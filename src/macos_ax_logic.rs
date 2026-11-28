@@ -207,6 +207,8 @@ pub const OPTIONAL_SCAN_MAX_NODES: usize = 20_000;
 pub fn optional_scan_may_continue(remaining: std::time::Duration, scan_nodes: usize) -> bool {
     remaining >= OPTIONAL_SCAN_MIN_REMAINING && scan_nodes < OPTIONAL_SCAN_MAX_NODES
 }
+/// Most rows one `read_range` reads.
+pub const READ_RANGE_MAX_ROWS: usize = 700;
 /// Rows read from the end of the transcript for a send baseline.
 pub const SEND_TAIL_ROWS: usize = 15;
 /// Most rows a send confirmation reads from the baseline start to the end; more new rows than
