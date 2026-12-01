@@ -38,6 +38,14 @@ pub trait KakaoBackend: Send + Sync {
     fn search_rooms(&self, query: &str) -> Result<Value>;
     fn open_room(&self, window_title: &str, require_self: bool) -> Result<Value>;
     fn close_room(&self, window_title: &str) -> Result<Value>;
+    /// [`KakaoBackend::close_room`] that first presses the window's one sheet button labelled
+    /// exactly `dismiss_modal` (macOS; only a sheet `modal.dismissible` describes).
+    fn close_room_with(&self, window_title: &str, dismiss_modal: Option<&str>) -> Result<Value> {
+        match dismiss_modal {
+            None => self.close_room(window_title),
+            Some(_) => Ok(json!({"status": "blocked", "reason": "dismiss_modal_unsupported", "databaseCalls": 0})),
+        }
+    }
     /// Members of an open group room, read from its member list (macOS).
     fn members(&self, window_title: &str, limit: i64) -> Result<Value>;
     fn read_messages(
@@ -1427,9 +1435,19 @@ impl<D: AxDriver + 'static> KakaoBackend for AxEngine<D> {
     }
 
     fn close_room(&self, window_title: &str) -> Result<Value> {
+        self.close_room_with(window_title, None)
+    }
+
+    fn close_room_with(&self, window_title: &str, dismiss_modal: Option<&str>) -> Result<Value> {
         validate_title(window_title)?;
         let mut args = Map::new();
         args.insert("windowTitle".to_string(), json!(window_title));
+        if let Some(label) = dismiss_modal {
+            if label.trim().is_empty() || label.len() > 256 {
+                return Err(KaxError::validation("dismiss_modal must be a button label of 1..256 bytes"));
+            }
+            args.insert("dismissModal".to_string(), json!(label));
+        }
         self.control_locked("close", args)
     }
 
@@ -1806,7 +1824,7 @@ impl<D: AxDriver + 'static> KakaoBackend for AxEngine<D> {
 
         // Parallel reads bounded by `max_workers` (up to 4).
         let worker_count = (max_workers as usize).min(window_titles.len());
-        let items: Vec<Value> = if worker_count <= 1 {
+        let mut items: Vec<Value> = if worker_count <= 1 {
             window_titles
                 .iter()
                 .map(|name| read_one_for_batch(self, name, limit, &prepared, &actual_titles))
@@ -1845,10 +1863,20 @@ impl<D: AxDriver + 'static> KakaoBackend for AxEngine<D> {
         };
 
         let mut cleanup = Vec::new();
+        // A window a sheet blocks stays open: nothing is pressed here. Its result and cleanup
+        // entry say so (`windowLeftOpen` with the `modal` it showed), and the caller may close
+        // it with `close(dismiss_modal=...)` after reading the sheet.
+        let mut left_open: Vec<String> = Vec::new();
         for name in opened.iter().rev() {
             if close_after || opened_unusable.contains(name) {
                 match self.close_room(name) {
-                    Ok(v) => cleanup.push(v),
+                    Ok(mut v) => {
+                        if v.get("reason").and_then(|r| r.as_str()) == Some("modal_dialog_present") {
+                            v["windowLeftOpen"] = json!(true);
+                            left_open.push(name.clone());
+                        }
+                        cleanup.push(v);
+                    }
                     Err(e) => cleanup.push(json!({
                         "status": "failed",
                         "windowTitle": name,
@@ -1858,6 +1886,14 @@ impl<D: AxDriver + 'static> KakaoBackend for AxEngine<D> {
             }
         }
 
+        for (name, item) in window_titles.iter().zip(items.iter_mut()) {
+            let title = actual_titles.get(name).cloned().unwrap_or_else(|| {
+                item.get("windowTitle").and_then(|v| v.as_str()).unwrap_or(name).to_string()
+            });
+            if left_open.contains(&title) {
+                item["windowLeftOpen"] = json!(true);
+            }
+        }
         let succeeded = items
             .iter()
             .filter(|i| i.get("status").and_then(|v| v.as_str()) == Some("ok"))

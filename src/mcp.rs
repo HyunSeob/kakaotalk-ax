@@ -327,12 +327,13 @@ fn fastmcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "kakaotalk_ax_close",
-            "description": "정확한 대상 대화창만 닫습니다. 방 나가기·앱 종료가 아닙니다. 기존 초안이 있으면 보존하고 중단합니다.",
+            "description": "정확한 대상 대화창만 닫습니다. 방 나가기·앱 종료가 아닙니다. 기존 초안이 있으면 보존하고 중단합니다.\n대화창에 안내 시트가 떠 있으면 modal_dialog_present와 함께 modal(texts·buttons·dismissible)을 줍니다. 시트 문구를 보고 눌러도 되면 dismiss_modal에 그 버튼 라벨(예: \"확인\")을 정확히 넘기세요. dismissible이 true이고 라벨이 같을 때만 그 버튼을 누르고 닫습니다(modalDismissed). macOS 전용.",
             "inputSchema": {
                 "type": "object",
                 "title": "kakaotalk_ax_closeArguments",
                 "properties": {
-                    "window_title": {"title": "Window Title", "type": "string"}
+                    "window_title": {"title": "Window Title", "type": "string"},
+                    "dismiss_modal": {"title": "Dismiss Modal", "type": "string"}
                 },
                 "required": ["window_title"]
             },
@@ -950,8 +951,13 @@ fn dispatch_tool_inner(
             )
         }
         "kakaotalk_ax_close" => {
-            check_allowed_keys(args, &["window_title"], allow_extra)?;
-            backend.close_room(req_str(args, "window_title")?)
+            check_allowed_keys(args, &["window_title", "dismiss_modal"], allow_extra)?;
+            let dismiss = match args.get("dismiss_modal") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.as_str()),
+                Some(_) => return Err(KaxError::validation("dismiss_modal must be a button label")),
+            };
+            backend.close_room_with(req_str(args, "window_title")?, dismiss)
         }
         "kakaotalk_ax_read" => {
             check_allowed_keys(

@@ -20,6 +20,7 @@ use crate::ax_core::AxDriver;
 use crate::error::{KaxError, Result};
 use crate::macos_rows::{centered_layout, own_side_layout, row_shape, LayoutNeed, SenderContext};
 use crate::macos_ax_logic::{
+    inspect_modal, modal_gone, ModalInspection, SheetTree,
     call_deadline, call_timeout, chat_window_check, check_search_toolbar_geometry,
     close_allowed_composers, is_macos_self_alias, member_item, member_limit_stop,
     parse_member_button, read_timeout, readable_transcript_check, resolve_self_menu_outcome,
@@ -705,6 +706,61 @@ fn ax_equal(a: &CfRef, b: &CfRef) -> bool {
 /// Node budget for one read pass: generous enough for `SEARCH_ROW_CAP` rows of ~5-10 nodes.
 const MAX_READ_NODES: usize = 100_000;
 
+/// The live AX tree for [`inspect_modal`] / [`modal_gone`]: a failed AX call is `None`; a
+/// missing or unsupported attribute is an empty value.
+struct LiveSheets;
+
+impl LiveSheets {
+    fn copy(el: &CfRef, name: &str) -> Option<Option<CfRef>> {
+        let attr = cf_string(name);
+        let mut val: CFTypeRef = std::ptr::null();
+        let rc = unsafe { AXUIElementCopyAttributeValue(el.as_ptr(), attr.as_ptr(), &mut val) };
+        match rc {
+            K_AX_ERROR_SUCCESS => Some(unsafe { CfRef::from_owned(val) }),
+            K_AX_ERROR_NO_VALUE | K_AX_ERROR_ATTRIBUTE_UNSUPPORTED | K_AX_ERROR_NOT_IMPLEMENTED => Some(None),
+            _ => None,
+        }
+    }
+    fn string(el: &CfRef, name: &str) -> Option<String> {
+        Some(Self::copy(el, name)?.and_then(|v| cf_to_string(v.as_ptr())).unwrap_or_default())
+    }
+}
+
+impl SheetTree for LiveSheets {
+    type El = CfRef;
+    fn children(&self, el: &CfRef) -> Option<Vec<CfRef>> {
+        Some(Self::copy(el, "AXChildren")?.map(|v| cf_to_elements(v.as_ptr())).unwrap_or_default())
+    }
+    fn role(&self, el: &CfRef) -> Option<String> {
+        Self::string(el, "AXRole")
+    }
+    fn text(&self, el: &CfRef) -> Option<String> {
+        Self::string(el, "AXValue")
+    }
+    fn label(&self, el: &CfRef) -> Option<String> {
+        let title = Self::string(el, "AXTitle")?;
+        if !title.is_empty() {
+            return Some(title);
+        }
+        Self::string(el, "AXDescription")
+    }
+}
+
+/// The read-only `modal` report of what blocks a window.
+fn modal_report(inspection: &ModalInspection<CfRef>) -> Value {
+    json!({
+        "texts": inspection.texts,
+        "buttons": inspection.buttons,
+        "dismissible": inspection.dismissible,
+    })
+}
+
+/// `modal` for a window that blocked with `modal_dialog_present` (only a sheet or dialog
+/// directly in it is described).
+fn modal_of(window: &CfRef) -> Option<Value> {
+    inspect_modal(&LiveSheets, window).map(|i| modal_report(&i))
+}
+
 struct ReadCtx {
     started: Instant,
     /// Stall deadline: pushed forward by [`ReadCtx::progress`] after every transcript row.
@@ -717,6 +773,8 @@ struct ReadCtx {
     optional_failures: HashMap<String, usize>,
     /// Add on-screen `frame`s ([x, y, w, h]) to row, text, image and button parts.
     collect_frames: bool,
+    /// What the target window's own sheet showed when a scan stopped at it.
+    modal: Option<Value>,
 }
 
 impl ReadCtx {
@@ -731,6 +789,7 @@ impl ReadCtx {
             text_bytes: 0,
             optional_failures: HashMap::new(),
             collect_frames: false,
+            modal: None,
         }
     }
 
@@ -871,6 +930,14 @@ impl ReadCtx {
     }
 
     fn controls(&mut self, window: &CfRef) -> Result<(usize, Vec<CfRef>)> {
+        let found = self.controls_inner(window);
+        if matches!(&found, Err(KaxError::Blocked(r)) if r == "modal_dialog_present") {
+            self.modal = modal_of(window);
+        }
+        found
+    }
+
+    fn controls_inner(&mut self, window: &CfRef) -> Result<(usize, Vec<CfRef>)> {
         if !self.elements(window, "AXSheets")?.is_empty() {
             return Err(KaxError::blocked("modal_dialog_present"));
         }
@@ -1222,6 +1289,10 @@ struct ControlCtx {
     /// Room-list scroll moved by [`ControlCtx::reveal_room_row`] (restored when the control
     /// call ends).
     room_row_scroll: Option<RoomRowScroll>,
+    /// What the target window's own sheet showed when a check stopped at it.
+    modal: Option<Value>,
+    /// While closing with `dismissModal`: the window's one sheet is set aside in its checks.
+    skip_direct_modal: bool,
 }
 
 /// A room-list scroll the tool moved: the scroll bar, its value before, where the tool last put
@@ -1243,6 +1314,8 @@ impl ControlCtx {
             visits: 0,
             actions: Vec::new(),
             room_row_scroll: None,
+            modal: None,
+            skip_direct_modal: false,
         }
     }
 
@@ -1372,6 +1445,9 @@ impl ControlCtx {
         }
         let role = Self::string(el, "AXRole");
         if matches!(role.as_str(), "AXSheet" | "AXDialog") {
+            if self.skip_direct_modal && depth == 1 {
+                return Ok(Vec::new());
+            }
             return Err(KaxError::blocked("modal_dialog_present"));
         }
         // A popover below the scan root (e.g. the member list) is not part of the window's own
@@ -1406,6 +1482,14 @@ impl ControlCtx {
 
     /// The window's controls and whether it has a composer (`false`: one-way channel window).
     fn chat_window_shape(&mut self, window: &CfRef) -> Result<(Vec<CfRef>, bool)> {
+        let shape = self.chat_window_shape_inner(window);
+        if matches!(&shape, Err(KaxError::Blocked(r)) if r == "modal_dialog_present") {
+            self.modal = modal_of(window);
+        }
+        shape
+    }
+
+    fn chat_window_shape_inner(&mut self, window: &CfRef) -> Result<(Vec<CfRef>, bool)> {
         if !Self::elements(window, "AXSheets").is_empty() {
             return Err(KaxError::blocked("modal_dialog_present"));
         }
@@ -2226,12 +2310,40 @@ impl ControlCtx {
     /// Closes the exact chat window titled `title`. A composer with text blocks the close
     /// (`existing_draft_preserved`). A window without a composer (one-way channel window) has no
     /// draft to lose and is closed as is; several composers still block.
-    fn close_window(&mut self, application: &CfRef, title: &str) -> Result<Map<String, Value>> {
+    fn close_window(
+        &mut self,
+        application: &CfRef,
+        title: &str,
+        dismiss_modal: Option<&str>,
+    ) -> Result<Map<String, Value>> {
         let target = Self::titled_window(application, title)?;
-        if !Self::elements(&target, "AXSheets").is_empty() {
+        let inspection = inspect_modal(&LiveSheets, &target);
+        self.modal = inspection.as_ref().map(modal_report);
+        // `dismissModal` presses the window's sheet only when it is the one simple kind (one
+        // sheet, one button, nothing else taking input, every lookup succeeded) and the caller
+        // named that button exactly; otherwise nothing is pressed.
+        let dismiss_button = match (dismiss_modal, &inspection) {
+            (Some(label), Some(found)) => {
+                if !found.dismissible {
+                    return Err(KaxError::blocked("modal_not_dismissible"));
+                }
+                if found.buttons.first().map(String::as_str) != Some(label) {
+                    return Err(KaxError::blocked("modal_label_mismatch"));
+                }
+                found.button.clone()
+            }
+            _ => None,
+        };
+        let sheets = Self::elements(&target, "AXSheets");
+        if !(sheets.is_empty() || (dismiss_button.is_some() && sheets.len() == 1)) {
             return Err(KaxError::blocked("modal_dialog_present"));
         }
-        let nodes = self.nodes(&target, false, 0)?;
+        // The usual checks first (with that one sheet set aside); the button is pressed only
+        // right before closing.
+        self.skip_direct_modal = dismiss_button.is_some();
+        let checked = self.nodes(&target, false, 0);
+        self.skip_direct_modal = false;
+        let nodes = checked?;
         let (composers, other_text_areas): (Vec<&CfRef>, Vec<&CfRef>) = nodes
             .iter()
             .filter(|n| Self::string(n, "AXRole") == "AXTextArea")
@@ -2257,6 +2369,19 @@ impl ControlCtx {
         }
         let close = Self::attr(&target, "AXCloseButton")
             .ok_or_else(|| KaxError::blocked("close_button_unavailable"))?;
+        let dismissed = dismiss_button.is_some();
+        if let Some(button) = &dismiss_button {
+            self.act(button, "AXPress")?;
+            // Gone only when the window's children were read and no sheet is among them.
+            let until = self.deadline.min(Instant::now() + Duration::from_millis(1500));
+            while modal_gone(&LiveSheets, &target) != Some(true) {
+                if Instant::now() >= until {
+                    return Err(KaxError::blocked("modal_dismiss_not_confirmed"));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            self.modal = None;
+        }
         self.act(&close, "AXPress")?;
         let until = self.deadline.min(Instant::now() + Duration::from_millis(1500));
         while Instant::now() < until {
@@ -2269,6 +2394,9 @@ impl ControlCtx {
                 m.insert("windowTitle".to_string(), json!(title));
                 m.insert("alreadyClosed".to_string(), json!(false));
                 m.insert("hadComposer".to_string(), json!(!composers.is_empty()));
+                if dismissed {
+                    m.insert("modalDismissed".to_string(), json!(true));
+                }
                 return Ok(m);
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -3511,6 +3639,9 @@ impl MacosAxDriver {
                 let mut m = Map::new();
                 m.insert("status".to_string(), json!("blocked"));
                 m.insert("reason".to_string(), json!(reason));
+                if let Some(modal) = ctx.modal.take() {
+                    m.insert("modal".to_string(), modal);
+                }
                 m
             }
             Err(_) => {
@@ -3967,6 +4098,9 @@ impl MacosAxDriver {
                 m.insert("reason".to_string(), json!(reason));
                 m.insert("windowTitle".to_string(), json!(title));
                 m.insert("windowOpened".to_string(), json!(window_opened));
+                if let Some(modal) = ctx.modal.take() {
+                    m.insert("modal".to_string(), modal);
+                }
                 return Ok(m);
             }
 
@@ -3985,7 +4119,8 @@ impl MacosAxDriver {
                 return Ok(m);
             }
             if command == "close" {
-                return ctx.close_window(&application, title);
+                let dismiss = args.get("dismissModal").and_then(|v| v.as_str());
+                return ctx.close_window(&application, title, dismiss);
             }
             let target = ctx.window(&application, title)?;
             if command == "members" {
@@ -4255,6 +4390,9 @@ impl MacosAxDriver {
                 let mut m = Map::new();
                 m.insert("status".to_string(), json!("blocked"));
                 m.insert("reason".to_string(), json!(reason));
+                if let Some(modal) = ctx.modal.take() {
+                    m.insert("modal".to_string(), modal);
+                }
                 m
             }
             Err(_) => {
