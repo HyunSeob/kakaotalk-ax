@@ -1690,8 +1690,6 @@ impl<D: AxDriver + 'static> KakaoBackend for AxEngine<D> {
         }
         let _budget = CallBudget::begin();
         let _ui = ui_session(&self.ui_root)?;
-        // The last longer scan for the topmost separator, keyed by the oldest row it was made
-        // under: it only changes when older rows load.
         // The last longer scan for the topmost separator, keyed by the oldest row and the row
         // count it was made under: loading older rows always raises the count, even when the new
         // oldest row repeats a short message ("네").
@@ -1699,9 +1697,12 @@ impl<D: AxDriver + 'static> KakaoBackend for AxEngine<D> {
         let scanned: std::cell::RefCell<Option<(ScanKey, Option<String>)>> = std::cell::RefCell::new(None);
         let deep_date = |check: &HeadCheck| -> Option<String> {
             let key: ScanKey = (check.top.clone()?, check.rows);
-            if let Some((at, date)) = scanned.borrow().as_ref() {
-                if *at == key {
-                    return date.clone();
+            // Without a row count the key cannot tell a load apart: scan again.
+            if key.1.is_some() {
+                if let Some((at, date)) = scanned.borrow().as_ref() {
+                    if *at == key {
+                        return date.clone();
+                    }
                 }
             }
             let date = self.loaded_oldest_date(window_title);
