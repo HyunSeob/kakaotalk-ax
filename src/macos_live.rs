@@ -23,7 +23,7 @@ use crate::macos_ax_logic::{
     call_deadline, call_timeout, chat_window_check, check_search_toolbar_geometry,
     close_allowed_composers, is_macos_self_alias, member_item, member_limit_stop,
     parse_member_button, read_timeout, readable_transcript_check, resolve_self_menu_outcome,
-    match_room_name, parse_folder_label, parse_room_row_labels, room_row_scroll_value, room_scroll_step, room_scroll_stop,
+    match_room_name, parse_folder_label, parse_room_row_labels, room_row_scroll_value, room_scroll_moved_by_user, room_scroll_should_restore, room_scroll_step, room_scroll_stop,
     ROOM_FOLDER_LIST_TITLE,
     room_row_is_self, split_room_type_prefix, verify_bound_self_window, ROOM_BADGE_SELF,
     AxFrame, COMPOSER_LABELS, MAX_MEMBER_LIMIT, MAX_ROOM_SCROLL_LIMIT, READ_ROW_CAP, SEARCH_ROW_CAP, SEND_TAIL_MAX_ROWS, SEARCH_TOOLBAR_BUTTON_COUNT,
@@ -1219,9 +1219,19 @@ struct ControlCtx {
     deadline: Instant,
     visits: usize,
     actions: Vec<Value>,
-    /// Room-list scroll moved by [`ControlCtx::reveal_room_row`]: the scroll bar, its value
-    /// before, and the value it settled on (restored when the control call ends).
-    room_row_scroll: Option<(CfRef, f64, Option<f64>)>,
+    /// Room-list scroll moved by [`ControlCtx::reveal_room_row`] (restored when the control
+    /// call ends).
+    room_row_scroll: Option<RoomRowScroll>,
+}
+
+/// A room-list scroll the tool moved: the scroll bar, its value before, where the tool last put
+/// it (read right after setting, so an app correction counts), and whether the user moved it
+/// meanwhile.
+struct RoomRowScroll {
+    bar: CfRef,
+    original: f64,
+    expected: Option<f64>,
+    user_moved: bool,
 }
 
 impl ControlCtx {
@@ -1965,7 +1975,7 @@ impl ControlCtx {
         if !Self::settable(&bar, "AXValue") {
             return Err(KaxError::blocked("room_list_scroll_unavailable"));
         }
-        self.room_row_scroll = Some((bar.clone(), original, None));
+        self.room_row_scroll = Some(RoomRowScroll { bar: bar.clone(), original, expected: None, user_moved: false });
         let page = rows.len().max(1);
         let hidden = total.saturating_sub(page).max(1) as f64;
         let mut value = room_row_scroll_value(index as usize, page, total);
@@ -1976,6 +1986,12 @@ impl ControlCtx {
             let before = shown_indices(&rows);
             if !Self::set_scroll_value(&bar, value) {
                 return Err(KaxError::blocked("room_list_scroll_failed"));
+            }
+            // Where the tool put the list: the value read right away (measured: it holds the set
+            // value; a correction the app makes would show here), else the target.
+            let expected = Self::scroll_value(&bar).unwrap_or(value);
+            if let Some(slot) = self.room_row_scroll.as_mut() {
+                slot.expected = Some(expected);
             }
             // Wait until the target row shows, or the shown rows have moved off the previous set
             // and then held still for 100 ms (the list settled elsewhere: correct right away).
@@ -1997,8 +2013,13 @@ impl ControlCtx {
                     break;
                 }
             }
-            if let Some(slot) = self.room_row_scroll.as_mut() {
-                slot.2 = Self::scroll_value(&bar).or(Some(value));
+            if room_scroll_moved_by_user(expected, Self::scroll_value(&bar)) {
+                // The user scrolled the list while the tool waited: stop moving it, and leave
+                // it where the user put it.
+                if let Some(slot) = self.room_row_scroll.as_mut() {
+                    slot.user_moved = true;
+                }
+                return Err(KaxError::blocked("room_list_moved_by_user"));
             }
             if shows(&rows) {
                 return Ok(());
@@ -2020,11 +2041,10 @@ impl ControlCtx {
     /// Puts back a scroll moved by [`ControlCtx::reveal_room_row`] unless the user scrolled the
     /// list meanwhile. Returns whether the position is the original one (`None`: nothing moved).
     fn restore_room_row_scroll(&mut self) -> Option<bool> {
-        let (bar, original, last) = self.room_row_scroll.take()?;
-        let restored = match (Self::scroll_value(&bar), last) {
-            (Some(cur), Some(last)) if (cur - last).abs() > 0.002 => false,
-            _ => Self::set_scroll_value(&bar, original),
-        };
+        let slot = self.room_row_scroll.take()?;
+        let current = Self::scroll_value(&slot.bar);
+        let restored = room_scroll_should_restore(slot.user_moved, slot.expected, current)
+            && Self::set_scroll_value(&slot.bar, slot.original);
         self.actions.push(json!({"action": "AXValue(roomListScroll)", "restored": restored}));
         Some(restored)
     }

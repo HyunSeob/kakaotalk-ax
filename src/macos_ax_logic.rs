@@ -518,6 +518,25 @@ pub fn room_scroll_stop(
 
 /// Scroll-bar `AXValue` (0.0–1.0) that puts the row at `index` near the middle of a list of
 /// `total_rows` rows showing `visible_rows` at a time (0.0 when everything fits).
+/// How far (in scroll-bar units) the room list may sit from where the tool put it and still
+/// count as unmoved.
+pub const ROOM_SCROLL_TOLERANCE: f64 = 0.002;
+
+/// Whether the room list moved away from where the tool put it (`expected`: the value read right
+/// after setting it, which includes any correction the app made). An unreadable current value
+/// proves nothing here.
+pub fn room_scroll_moved_by_user(expected: f64, current: Option<f64>) -> bool {
+    current.is_some_and(|c| (c - expected).abs() > ROOM_SCROLL_TOLERANCE)
+}
+
+/// Whether to put the room list back: only when nobody moved it and it is still readably where
+/// the tool left it. A user move, an unreadable current value or an unknown expected position
+/// all leave it alone (reported as `restored: false`).
+pub fn room_scroll_should_restore(user_moved: bool, expected: Option<f64>, current: Option<f64>) -> bool {
+    !user_moved
+        && matches!((expected, current), (Some(e), Some(c)) if (c - e).abs() <= ROOM_SCROLL_TOLERANCE)
+}
+
 pub fn room_row_scroll_value(index: usize, visible_rows: usize, total_rows: usize) -> f64 {
     let hidden = total_rows.saturating_sub(visible_rows);
     if hidden == 0 {

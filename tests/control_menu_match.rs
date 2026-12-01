@@ -1021,3 +1021,34 @@ fn room_entries_mark_the_self_chat_row_by_label_and_require_self_opens_it() {
         "self_room_not_verified"
     );
 }
+
+mod room_scroll_restore {
+    use kakaotalk_ax::macos_ax_logic::{room_scroll_moved_by_user, room_scroll_should_restore};
+
+    #[test]
+    fn a_user_scroll_while_waiting_is_noticed_and_never_undone() {
+        // The tool put the list at 0.40; while it waited the user scrolled to 0.65.
+        assert!(room_scroll_moved_by_user(0.40, Some(0.65)));
+        // Restoring then must not move it back, whatever the current value reads.
+        assert!(!room_scroll_should_restore(true, Some(0.40), Some(0.65)));
+        assert!(!room_scroll_should_restore(true, Some(0.40), Some(0.40)));
+        // A user scroll after the tool finished waiting: current differs from where it left it.
+        assert!(!room_scroll_should_restore(false, Some(0.40), Some(0.65)));
+    }
+
+    #[test]
+    fn an_unreadable_value_never_restores_and_proves_no_move() {
+        assert!(!room_scroll_should_restore(false, Some(0.40), None));
+        assert!(!room_scroll_should_restore(false, None, Some(0.40)));
+        assert!(!room_scroll_moved_by_user(0.40, None));
+    }
+
+    #[test]
+    fn the_list_where_the_tool_left_it_is_put_back() {
+        assert!(room_scroll_should_restore(false, Some(0.40), Some(0.4015)));
+        assert!(!room_scroll_moved_by_user(0.40, Some(0.4015)));
+        // An app correction is part of `expected` (read right after setting), so a list that
+        // stayed at the corrected end value still counts as unmoved.
+        assert!(room_scroll_should_restore(false, Some(1.0), Some(1.0)));
+    }
+}
