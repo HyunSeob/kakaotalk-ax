@@ -1692,15 +1692,20 @@ impl<D: AxDriver + 'static> KakaoBackend for AxEngine<D> {
         let _ui = ui_session(&self.ui_root)?;
         // The last longer scan for the topmost separator, keyed by the oldest row it was made
         // under: it only changes when older rows load.
-        let scanned: std::cell::RefCell<Option<(String, Option<String>)>> = std::cell::RefCell::new(None);
-        let deep_date = |top: &str| -> Option<String> {
+        // The last longer scan for the topmost separator, keyed by the oldest row and the row
+        // count it was made under: loading older rows always raises the count, even when the new
+        // oldest row repeats a short message ("네").
+        type ScanKey = (String, Option<u64>);
+        let scanned: std::cell::RefCell<Option<(ScanKey, Option<String>)>> = std::cell::RefCell::new(None);
+        let deep_date = |check: &HeadCheck| -> Option<String> {
+            let key: ScanKey = (check.top.clone()?, check.rows);
             if let Some((at, date)) = scanned.borrow().as_ref() {
-                if at == top {
+                if *at == key {
                     return date.clone();
                 }
             }
             let date = self.loaded_oldest_date(window_title);
-            *scanned.borrow_mut() = Some((top.to_string(), date.clone()));
+            *scanned.borrow_mut() = Some((key, date.clone()));
             date
         };
         let mut head = || {
@@ -1708,8 +1713,8 @@ impl<D: AxDriver + 'static> KakaoBackend for AxEngine<D> {
             if until_date.is_some() && check.date.is_none() {
                 // The first rows may be partway through a day: look further down for the
                 // topmost separator (again only after older rows loaded).
-                if let Some(top) = check.top.clone() {
-                    check.date = deep_date(&top);
+                if check.top.is_some() {
+                    check.date = deep_date(&check);
                 }
             }
             check
@@ -1732,11 +1737,8 @@ impl<D: AxDriver + 'static> KakaoBackend for AxEngine<D> {
             obj.insert("readAfter".to_string(), json!(read_after));
             if !read_after && obj.get("status").and_then(|v| v.as_str()) == Some("ok") {
                 // No transcript read: the oldest loaded day comes from the first rows.
-                let top = self.head_check(window_title).top;
-                let date = match top {
-                    Some(top) => deep_date(&top),
-                    None => self.loaded_oldest_date(window_title),
-                };
+                let check = self.head_check(window_title);
+                let date = if check.top.is_some() { deep_date(&check) } else { self.loaded_oldest_date(window_title) };
                 obj.insert("exposedOldestDate".to_string(), json!(date));
             }
         }

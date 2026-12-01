@@ -39,8 +39,22 @@ pub fn validate_iso_date<'a>(value: &'a str, name: &str) -> Result<&'a str> {
         && digits(0..4)
         && digits(5..7)
         && digits(8..10)
-        && (1..=12).contains(&value[5..7].parse::<u32>().unwrap_or(0))
-        && (1..=31).contains(&value[8..10].parse::<u32>().unwrap_or(0));
+        && {
+            let (y, m, d) = (
+                value[0..4].parse::<u32>().unwrap_or(0),
+                value[5..7].parse::<u32>().unwrap_or(0),
+                value[8..10].parse::<u32>().unwrap_or(0),
+            );
+            let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+            let days = match m {
+                1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                4 | 6 | 9 | 11 => 30,
+                2 if leap => 29,
+                2 => 28,
+                _ => 0,
+            };
+            (1..=days).contains(&d)
+        };
     if !ok {
         return Err(KaxError::validation(format!("{name} must be a date YYYY-MM-DD")));
     }

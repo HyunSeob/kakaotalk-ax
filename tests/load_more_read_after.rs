@@ -251,3 +251,33 @@ fn until_date_must_be_a_date() {
         assert!(e.load_more_with("Fixture", 1, false, Some(bad)).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn a_repeated_short_top_row_after_a_load_does_not_reuse_the_old_scan() {
+    // The oldest row reads "네" before and after the load (the same person's short reply), and
+    // the topmost separator sits below the first six rows both times.
+    let mut first = vec![Row::Text("네".to_string())];
+    first.extend(texts("다섯째 날 앞", 20));
+    first.extend(day("2026년 8월 5일 수요일", "다섯째 날", 10));
+    let mut older = vec![Row::Text("네".to_string())];
+    older.extend(texts("둘째 날 앞", 20));
+    older.extend(day("2026년 8월 2일 일요일", "둘째 날", 10));
+    let driver = Driver::new(first, vec![Step::Older(older)]);
+    let (e, _d) = engine(&driver);
+    let out = e.load_more_with("Fixture", 10, false, Some("2026-08-03")).unwrap();
+    assert_eq!(out["loadStopReason"], "until_date", "Aug 2 is now the topmost separator");
+    assert_eq!(out["pagesAttempted"], 1);
+    assert_eq!(out["exposedOldestDate"], "2026-08-02");
+}
+
+#[test]
+fn until_date_rejects_days_that_do_not_exist() {
+    let driver = Driver::new(texts("오늘", 3), vec![]);
+    let (e, _d) = engine(&driver);
+    for bad in ["2026-02-31", "2025-02-29", "2026-04-31", "1900-02-29"] {
+        assert!(e.load_more_with("Fixture", 1, false, Some(bad)).is_err(), "{bad}");
+    }
+    for good in ["2024-02-29", "2000-02-29", "2026-12-31"] {
+        assert!(e.load_more_with("Fixture", 1, false, Some(good)).is_ok(), "{good}");
+    }
+}
