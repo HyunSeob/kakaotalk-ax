@@ -198,6 +198,15 @@ pub fn check_search_toolbar_geometry(
 pub const READ_ROW_CAP: usize = 1000;
 /// How many of the first transcript rows are scanned for the topmost date separator.
 pub const OLDEST_DATE_SCAN_ROWS: usize = 120;
+/// The oldest-date scan is optional: it stops when the call has less than this left (so the
+/// read itself can still finish) or after this many AX nodes of its own.
+pub const OPTIONAL_SCAN_MIN_REMAINING: std::time::Duration = std::time::Duration::from_secs(3);
+pub const OPTIONAL_SCAN_MAX_NODES: usize = 20_000;
+
+/// Whether an optional scan (the oldest loaded date) may read another row.
+pub fn optional_scan_may_continue(remaining: std::time::Duration, scan_nodes: usize) -> bool {
+    remaining >= OPTIONAL_SCAN_MIN_REMAINING && scan_nodes < OPTIONAL_SCAN_MAX_NODES
+}
 /// Rows read from the end of the transcript for a send baseline.
 pub const SEND_TAIL_ROWS: usize = 15;
 /// Most rows a send confirmation reads from the baseline start to the end; more new rows than

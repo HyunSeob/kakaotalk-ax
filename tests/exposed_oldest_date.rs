@@ -91,3 +91,15 @@ fn the_topmost_separator_gives_the_oldest_loaded_day() {
     assert_eq!(head_oldest_date(&[body(0, "2025년 2월 11일 화요일")]), None, "a message body is not a separator");
     assert_eq!(head_oldest_date(&[separator(0, "가상 버튼")]), None);
 }
+
+#[test]
+fn the_optional_scan_leaves_the_read_its_time_and_nodes() {
+    use kakaotalk_ax::macos_ax_logic::{optional_scan_may_continue, OPTIONAL_SCAN_MAX_NODES};
+    use std::time::Duration;
+    assert!(optional_scan_may_continue(Duration::from_secs(60), 0));
+    // Under three seconds of the call left: stop scanning so the read can still finish.
+    assert!(!optional_scan_may_continue(Duration::from_millis(2900), 0));
+    // Its own node budget, apart from the read's.
+    assert!(optional_scan_may_continue(Duration::from_secs(60), OPTIONAL_SCAN_MAX_NODES - 1));
+    assert!(!optional_scan_may_continue(Duration::from_secs(60), OPTIONAL_SCAN_MAX_NODES));
+}

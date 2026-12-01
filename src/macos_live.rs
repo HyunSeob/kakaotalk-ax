@@ -26,7 +26,7 @@ use crate::macos_ax_logic::{
     match_room_name, parse_folder_label, parse_room_row_labels, room_row_scroll_value, room_scroll_step, room_scroll_stop,
     ROOM_FOLDER_LIST_TITLE,
     room_row_is_self, split_room_type_prefix, verify_bound_self_window, ROOM_BADGE_SELF,
-    AxFrame, COMPOSER_LABELS, MAX_MEMBER_LIMIT, MAX_ROOM_SCROLL_LIMIT, OLDEST_DATE_SCAN_ROWS, READ_ROW_CAP, SEARCH_ROW_CAP, SEND_TAIL_MAX_ROWS, SEARCH_TOOLBAR_BUTTON_COUNT,
+    AxFrame, COMPOSER_LABELS, MAX_MEMBER_LIMIT, MAX_ROOM_SCROLL_LIMIT, optional_scan_may_continue, OLDEST_DATE_SCAN_ROWS, READ_ROW_CAP, SEARCH_ROW_CAP, SEND_TAIL_MAX_ROWS, SEARCH_TOOLBAR_BUTTON_COUNT,
     SELF_MENU_TITLES, SELF_PROFILE_LABELS, SEND_BUTTON_TITLES,
 };
 
@@ -3084,9 +3084,12 @@ impl MacosAxDriver {
 
     /// The date of the topmost loaded date separator: the first rows are scanned down in small
     /// chunks until one shows (the top rows may start partway through a day), up to
-    /// [`OLDEST_DATE_SCAN_ROWS`] rows. `None` when no separator shows or a read fails.
+    /// [`OLDEST_DATE_SCAN_ROWS`] rows. `None` when no separator shows, a read fails or the scan
+    /// runs out of its own budget ([`optional_scan_may_continue`]). Each row restarts the stall
+    /// timer like a transcript row; the caller keeps the read's own limits apart from it.
     fn topmost_separator_date(ctx: &mut ReadCtx, table: &CfRef) -> Option<String> {
         let total = ControlCtx::reported_row_count(table)?;
+        let nodes_before = ctx.nodes_visited;
         let attr = cf_string("AXRows");
         let mut start = 0usize;
         while start < total.min(OLDEST_DATE_SCAN_ROWS) {
@@ -3100,8 +3103,13 @@ impl MacosAxDriver {
             }
             let guard = CfRef(val);
             for (i, row) in cf_to_elements(guard.as_ptr()).iter().enumerate() {
+                let remaining = ctx.hard_deadline.saturating_duration_since(Instant::now());
+                if !optional_scan_may_continue(remaining, ctx.nodes_visited.saturating_sub(nodes_before)) {
+                    return None;
+                }
                 // Row by row: a separator already found is kept even if a later row fails.
                 let parsed = ctx.read_row_checked(row, start + i, true).ok()?;
+                ctx.progress();
                 if let Some(date) = crate::macos_rows::head_oldest_date(std::slice::from_ref(&parsed)) {
                     return Some(date);
                 }
@@ -3298,8 +3306,16 @@ impl MacosAxDriver {
             // Rows above the read limit: the oldest loaded day is the topmost separator
             // (searches read 5000 rows and do not report it). Scanned before the stability
             // check below, so older rows loading meanwhile fail the read instead of skewing it.
-            let exposed_oldest = (before.2 > 0 && action != "read_all")
-                .then(|| Self::topmost_separator_date(&mut ctx, &tables[0]));
+            let exposed_oldest = (before.2 > 0 && action != "read_all").then(|| {
+                // Optional: whatever the scan finds or fails on, the read itself goes on with
+                // its own node and text limits as they were and a fresh stall timer.
+                let (nodes, bytes) = (ctx.nodes_visited, ctx.text_bytes);
+                let date = Self::topmost_separator_date(&mut ctx, &tables[0]);
+                ctx.nodes_visited = nodes;
+                ctx.text_bytes = bytes;
+                ctx.progress();
+                date
+            });
             let after = ctx.rows(&tables[0], cap)?;
             let mut current_windows = Vec::new();
             for w in ctx.elements(&application, "AXWindows")? {
