@@ -233,3 +233,39 @@ fn a_driver_without_range_reads_is_unsupported() {
     assert!(e.read_messages_from_oldest("Fixture", 501, 0, "").is_err());
     assert!(e.read_messages_from_oldest("Fixture", 10, 10, "").is_err(), "a later page needs the token");
 }
+
+#[test]
+fn a_new_message_never_changes_the_token_whatever_the_room_size() {
+    // Rooms crossing the sizes where the rows a token covers used to change (11→12, 12→13,
+    // 16→17 rows including the spacer under the newest message).
+    for size in [11usize, 12, 16] {
+        let mut rows: Vec<Value> = (0..size - 1).map(|i| text(&format!("말 {i}"))).collect();
+        rows.push(spacer());
+        let driver = Driver::new(rows);
+        let (e, _d) = engine(&driver);
+        let first = e.read_messages_from_oldest("Fixture", 3, 0, "").unwrap();
+        let token = first["snapshotId"].as_str().unwrap().to_string();
+        {
+            let mut r = driver.rows.lock().unwrap();
+            let n = r.len();
+            r.insert(n - 1, text("새 메시지"));
+        }
+        let again = e.read_messages_from_oldest("Fixture", 3, 0, &token).unwrap();
+        assert_eq!(again["status"], "ok", "{size} → {} rows", size + 1);
+        assert_eq!(again["snapshotId"], token, "{size} → {} rows", size + 1);
+        // Older rows still change it.
+        driver.rows.lock().unwrap().insert(0, text("더 오래된 말"));
+        let older = e.read_messages_from_oldest("Fixture", 3, 0, &token).unwrap();
+        assert_eq!(older["status"], "snapshot_changed", "{size} rows, older loaded");
+    }
+}
+
+#[test]
+fn another_rooms_token_does_not_match() {
+    let driver = Driver::new(history());
+    let (e, _d) = engine(&driver);
+    let token = e.read_messages_from_oldest("Fixture", 10, 0, "").unwrap()["snapshotId"].as_str().unwrap().to_string();
+    // Same rows (the fake driver ignores the title), different room title.
+    let other = e.read_messages_from_oldest("Other room", 10, 10, &token).unwrap();
+    assert_eq!(other["status"], "snapshot_changed");
+}

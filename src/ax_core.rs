@@ -1499,9 +1499,12 @@ impl<D: AxDriver + 'static> KakaoBackend for AxEngine<D> {
         if head.get("status").and_then(|v| v.as_str()) != Some("ok") {
             return Ok(head);
         }
-        let anchor = oldest_anchor(&head);
+        // A later page compares the same rows its token was made with.
+        let anchor_rows = oldest_anchor_rows_of(snapshot_id).unwrap_or_else(|| oldest_anchor_rows(&head));
+        let anchor = oldest_anchor(&head, window_title, anchor_rows);
         if !snapshot_id.is_empty() && snapshot_id != anchor {
-            return Ok(changed("Older rows were loaded; restart at offset 0", &anchor));
+            let fresh = oldest_anchor(&head, window_title, oldest_anchor_rows(&head));
+            return Ok(changed("Older rows were loaded; restart at offset 0", &fresh));
         }
         let head_total = head.get("exposedRowCount").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
         let offset_u = offset as usize;
@@ -1571,9 +1574,9 @@ impl<D: AxDriver + 'static> KakaoBackend for AxEngine<D> {
         // re-read with the same anchor confirms the page.
         match self.driver.read_range(window_title, 0, LOAD_HEAD_ROWS) {
             Some(Ok(again)) if again.get("status").and_then(|v| v.as_str()) == Some("ok") => {
-                let now = oldest_anchor(&again);
-                if now != anchor {
-                    return Ok(changed("Older rows were loaded while reading; restart at offset 0", &now));
+                if oldest_anchor(&again, window_title, anchor_rows) != anchor {
+                    let fresh = oldest_anchor(&again, window_title, oldest_anchor_rows(&again));
+                    return Ok(changed("Older rows were loaded while reading; restart at offset 0", &fresh));
                 }
             }
             Some(Ok(again)) => return Ok(again),
@@ -2537,25 +2540,35 @@ const READ_FROM_OLDEST_CONTEXT_ROWS: usize = 30;
 /// How far above that a `from=oldest` page looks for its date separator.
 const READ_FROM_OLDEST_DATE_SCAN_ROWS: usize = 300;
 
-/// The `from=oldest` page token: a digest of the first loaded rows (without layout verdicts or
-/// unread counts), so a newly loaded top row that repeats a short message ("네") still changes
-/// it. Rows within a few of the bottom are left out: new messages never change the token.
-fn oldest_anchor(head: &Value) -> String {
-    let rows: Vec<Value> = head.get("rows").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+/// How many of the first rows a new `from=oldest` token covers: those far enough from the
+/// bottom that new messages cannot reach them (at least the first row, at most
+/// [`LOAD_HEAD_ROWS`]). The count is kept in the token, so later pages compare the same rows
+/// however many rows arrive below.
+fn oldest_anchor_rows(head: &Value) -> usize {
     let total = head.get("exposedRowCount").and_then(|v| v.as_u64()).unwrap_or(0);
-    let far: Vec<Value> = rows
+    let far = (0..LOAD_HEAD_ROWS as u64).filter(|i| i + 2 * LOAD_HEAD_ROWS as u64 <= total).count();
+    far.clamp(1, LOAD_HEAD_ROWS)
+}
+
+/// The row count a `from=oldest` token was made with (its first hex digit), if it is one.
+fn oldest_anchor_rows_of(token: &str) -> Option<usize> {
+    let n = token.chars().next()?.to_digit(16)? as usize;
+    (1..=LOAD_HEAD_ROWS).contains(&n).then_some(n)
+}
+
+/// The `from=oldest` page token: the number of rows it covers (first hex digit) and a digest of
+/// the window title and those first `rows` rows (without layout verdicts or unread counts), so a
+/// newly loaded top row that repeats a short message ("네") still changes it, new messages
+/// below never do, and another room's token does not match.
+fn oldest_anchor(head: &Value, window_title: &str, rows: usize) -> String {
+    let all: Vec<Value> = head.get("rows").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let anchors: Vec<Option<String>> = all
         .iter()
-        .filter(|r| {
-            r.get("rowIndex").and_then(|v| v.as_u64()).is_some_and(|i| i + 2 * LOAD_HEAD_ROWS as u64 <= total)
-        })
-        .cloned()
+        .filter(|r| r.get("rowIndex").and_then(|v| v.as_u64()).is_some_and(|i| i < rows as u64))
+        .map(|r| crate::macos_rows::row_anchor(std::slice::from_ref(r)))
         .collect();
-    let anchors: Vec<Option<String>> = if far.is_empty() {
-        vec![crate::macos_rows::row_anchor(&rows)]
-    } else {
-        far.iter().map(|r| crate::macos_rows::row_anchor(std::slice::from_ref(r))).collect()
-    };
-    legacy_snapshot_id(&json!({"from": "oldest", "anchors": anchors}))
+    let digest = legacy_snapshot_id(&json!({"from": "oldest", "title": window_title, "anchors": anchors}));
+    format!("{rows:x}{}", &digest[1..])
 }
 
 #[allow(clippy::too_many_arguments)]
