@@ -706,8 +706,8 @@ fn ax_equal(a: &CfRef, b: &CfRef) -> bool {
 /// Node budget for one read pass: generous enough for `SEARCH_ROW_CAP` rows of ~5-10 nodes.
 const MAX_READ_NODES: usize = 100_000;
 
-/// The live AX tree for [`inspect_modal`] / [`modal_gone`]: a failed AX call is `None`; a
-/// missing or unsupported attribute is an empty value.
+/// The live AX tree for [`inspect_modal`] / [`modal_gone`]: a failed AX call is `None`. Only a
+/// text, title or description may be missing (read as empty); children and role must be read.
 struct LiveSheets;
 
 impl LiveSheets {
@@ -728,11 +728,12 @@ impl LiveSheets {
 
 impl SheetTree for LiveSheets {
     type El = CfRef;
+    // Children and role must be read for real: a missing value there is a failed lookup.
     fn children(&self, el: &CfRef) -> Option<Vec<CfRef>> {
-        Some(Self::copy(el, "AXChildren")?.map(|v| cf_to_elements(v.as_ptr())).unwrap_or_default())
+        Self::copy(el, "AXChildren")?.map(|v| cf_to_elements(v.as_ptr()))
     }
     fn role(&self, el: &CfRef) -> Option<String> {
-        Self::string(el, "AXRole")
+        Self::copy(el, "AXRole")?.and_then(|v| cf_to_string(v.as_ptr()))
     }
     fn text(&self, el: &CfRef) -> Option<String> {
         Self::string(el, "AXValue")
@@ -931,9 +932,10 @@ impl ReadCtx {
 
     fn controls(&mut self, window: &CfRef) -> Result<(usize, Vec<CfRef>)> {
         let found = self.controls_inner(window);
-        if matches!(&found, Err(KaxError::Blocked(r)) if r == "modal_dialog_present") {
-            self.modal = modal_of(window);
-        }
+        self.modal = match &found {
+            Err(KaxError::Blocked(r)) if r == "modal_dialog_present" => modal_of(window),
+            _ => None,
+        };
         found
     }
 
@@ -1483,9 +1485,10 @@ impl ControlCtx {
     /// The window's controls and whether it has a composer (`false`: one-way channel window).
     fn chat_window_shape(&mut self, window: &CfRef) -> Result<(Vec<CfRef>, bool)> {
         let shape = self.chat_window_shape_inner(window);
-        if matches!(&shape, Err(KaxError::Blocked(r)) if r == "modal_dialog_present") {
-            self.modal = modal_of(window);
-        }
+        self.modal = match &shape {
+            Err(KaxError::Blocked(r)) if r == "modal_dialog_present" => modal_of(window),
+            _ => None,
+        };
         shape
     }
 
@@ -2318,17 +2321,21 @@ impl ControlCtx {
     ) -> Result<Map<String, Value>> {
         let target = Self::titled_window(application, title)?;
         let inspection = inspect_modal(&LiveSheets, &target);
-        self.modal = inspection.as_ref().map(modal_report);
+        self.modal = None;
+        let blocked_by_modal = |ctx: &mut Self, reason: &str| {
+            ctx.modal = inspection.as_ref().map(modal_report);
+            KaxError::blocked(reason)
+        };
         // `dismissModal` presses the window's sheet only when it is the one simple kind (one
         // sheet, one button, nothing else taking input, every lookup succeeded) and the caller
         // named that button exactly; otherwise nothing is pressed.
         let dismiss_button = match (dismiss_modal, &inspection) {
             (Some(label), Some(found)) => {
                 if !found.dismissible {
-                    return Err(KaxError::blocked("modal_not_dismissible"));
+                    return Err(blocked_by_modal(self, "modal_not_dismissible"));
                 }
                 if found.buttons.first().map(String::as_str) != Some(label) {
-                    return Err(KaxError::blocked("modal_label_mismatch"));
+                    return Err(blocked_by_modal(self, "modal_label_mismatch"));
                 }
                 found.button.clone()
             }
@@ -2336,14 +2343,19 @@ impl ControlCtx {
         };
         let sheets = Self::elements(&target, "AXSheets");
         if !(sheets.is_empty() || (dismiss_button.is_some() && sheets.len() == 1)) {
-            return Err(KaxError::blocked("modal_dialog_present"));
+            return Err(blocked_by_modal(self, "modal_dialog_present"));
         }
         // The usual checks first (with that one sheet set aside); the button is pressed only
         // right before closing.
         self.skip_direct_modal = dismiss_button.is_some();
         let checked = self.nodes(&target, false, 0);
         self.skip_direct_modal = false;
-        let nodes = checked?;
+        let nodes = match checked {
+            Err(KaxError::Blocked(r)) if r == "modal_dialog_present" => {
+                return Err(blocked_by_modal(self, "modal_dialog_present"));
+            }
+            other => other?,
+        };
         let (composers, other_text_areas): (Vec<&CfRef>, Vec<&CfRef>) = nodes
             .iter()
             .filter(|n| Self::string(n, "AXRole") == "AXTextArea")
@@ -2372,15 +2384,28 @@ impl ControlCtx {
         let dismissed = dismiss_button.is_some();
         if let Some(button) = &dismiss_button {
             self.act(button, "AXPress")?;
-            // Gone only when the window's children were read and no sheet is among them.
+            // Gone only when the window's children were read and no sheet is among them. A
+            // window that closed itself on the press is done.
             let until = self.deadline.min(Instant::now() + Duration::from_millis(1500));
-            while modal_gone(&LiveSheets, &target) != Some(true) {
+            loop {
+                if modal_gone(&LiveSheets, &target) == Some(true) {
+                    break;
+                }
+                if !Self::elements(application, "AXWindows").iter().any(|w| Self::string(w, "AXTitle") == title) {
+                    let mut m = Map::new();
+                    m.insert("status".to_string(), json!("ok"));
+                    m.insert("windowTitle".to_string(), json!(title));
+                    m.insert("alreadyClosed".to_string(), json!(true));
+                    m.insert("modalDismissed".to_string(), json!(true));
+                    return Ok(m);
+                }
                 if Instant::now() >= until {
+                    // The button was pressed (see `actions`); report what the window shows now.
+                    self.modal = modal_of(&target);
                     return Err(KaxError::blocked("modal_dismiss_not_confirmed"));
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
-            self.modal = None;
         }
         self.act(&close, "AXPress")?;
         let until = self.deadline.min(Instant::now() + Duration::from_millis(1500));
@@ -2394,8 +2419,9 @@ impl ControlCtx {
                 m.insert("windowTitle".to_string(), json!(title));
                 m.insert("alreadyClosed".to_string(), json!(false));
                 m.insert("hadComposer".to_string(), json!(!composers.is_empty()));
-                if dismissed {
-                    m.insert("modalDismissed".to_string(), json!(true));
+                if dismiss_modal.is_some() {
+                    // false: there was no sheet to dismiss; the window closed as usual.
+                    m.insert("modalDismissed".to_string(), json!(dismissed));
                 }
                 return Ok(m);
             }
@@ -3470,6 +3496,9 @@ impl MacosAxDriver {
                 let mut m = Map::new();
                 m.insert("status".to_string(), json!("blocked"));
                 m.insert("reason".to_string(), json!(reason));
+                if let Some(modal) = ctx.modal.take() {
+                    m.insert("modal".to_string(), modal);
+                }
                 m
             }
             Err(_) => {
@@ -4758,6 +4787,9 @@ impl MacosAxDriver {
                 let mut m = Map::new();
                 m.insert("status".to_string(), json!("blocked"));
                 m.insert("reason".to_string(), json!(reason));
+                if let Some(modal) = ctx.modal.take() {
+                    m.insert("modal".to_string(), modal);
+                }
                 m
             }
             Err(_) => {
