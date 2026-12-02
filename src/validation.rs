@@ -29,6 +29,38 @@ pub fn validate_integer(value: i64, name: &str, low: i64, high: i64) -> Result<i
     Ok(value)
 }
 
+/// A calendar date `YYYY-MM-DD` (compared as text with the ISO dates the reads report).
+pub fn validate_iso_date<'a>(value: &'a str, name: &str) -> Result<&'a str> {
+    let b = value.as_bytes();
+    let digits = |r: std::ops::Range<usize>| b[r].iter().all(u8::is_ascii_digit);
+    let ok = b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && digits(0..4)
+        && digits(5..7)
+        && digits(8..10)
+        && {
+            let (y, m, d) = (
+                value[0..4].parse::<u32>().unwrap_or(0),
+                value[5..7].parse::<u32>().unwrap_or(0),
+                value[8..10].parse::<u32>().unwrap_or(0),
+            );
+            let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+            let days = match m {
+                1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                4 | 6 | 9 | 11 => 30,
+                2 if leap => 29,
+                2 => 28,
+                _ => 0,
+            };
+            (1..=days).contains(&d)
+        };
+    if !ok {
+        return Err(KaxError::validation(format!("{name} must be a date YYYY-MM-DD")));
+    }
+    Ok(value)
+}
+
 pub fn validate_query_text(value: &str, allow_empty: bool) -> Result<&str> {
     if (!allow_empty && value.trim().is_empty()) || value.len() > 4096 {
         return Err(KaxError::validation(
