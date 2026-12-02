@@ -1187,6 +1187,10 @@ pub trait SheetTree {
     fn text(&self, el: &Self::El) -> Option<String>;
     /// A button's label: its title, else its description.
     fn label(&self, el: &Self::El) -> Option<String>;
+    /// The application's windows.
+    fn windows(&self, app: &Self::El) -> Option<Vec<Self::El>>;
+    /// A window's title.
+    fn title(&self, el: &Self::El) -> Option<String>;
 }
 
 /// What a sheet or dialog directly in a window shows, read only. `dismissible` is true only for
@@ -1275,4 +1279,37 @@ pub fn inspect_modal<T: SheetTree>(tree: &T, window: &T::El) -> Option<ModalInsp
 /// were read and none is one; `None` when a lookup failed (never taken as gone).
 pub fn modal_gone<T: SheetTree>(tree: &T, window: &T::El) -> Option<bool> {
     Some(direct_modals(tree, window)?.is_empty())
+}
+
+/// Reads `window`'s sheet again right before pressing and returns the button to press: the
+/// button as read now, only when the sheet is still dismissible with the same texts and buttons
+/// the caller's label was checked against. Otherwise `Err` with what the window shows now
+/// (`None`: no sheet any more), and nothing is to be pressed; a failed lookup is never the same.
+pub fn button_to_press<T: SheetTree>(
+    tree: &T,
+    window: &T::El,
+    before: &ModalInspection<T::El>,
+) -> std::result::Result<T::El, Option<ModalInspection<T::El>>> {
+    let now = inspect_modal(tree, window);
+    let unchanged = now.as_ref().is_some_and(|now| {
+        before.dismissible && now.dismissible && now.texts == before.texts && now.buttons == before.buttons
+    });
+    match now {
+        Some(ModalInspection { button: Some(button), .. }) if unchanged => Ok(button),
+        other => Err(other),
+    }
+}
+
+/// Whether the window titled `title` is gone from `app`: only when the window list and every
+/// window's title were read and none is `title` (a failed lookup is never taken as closed).
+pub fn window_gone<T: SheetTree>(tree: &T, app: &T::El, title: &str) -> bool {
+    let Some(windows) = tree.windows(app) else { return false };
+    let mut titles = Vec::with_capacity(windows.len());
+    for window in &windows {
+        match tree.title(window) {
+            Some(t) => titles.push(t),
+            None => return false,
+        }
+    }
+    !titles.iter().any(|t| t == title)
 }

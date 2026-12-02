@@ -20,7 +20,7 @@ use crate::ax_core::AxDriver;
 use crate::error::{KaxError, Result};
 use crate::macos_rows::{centered_layout, own_side_layout, row_shape, LayoutNeed, SenderContext};
 use crate::macos_ax_logic::{
-    inspect_modal, modal_gone, ModalInspection, SheetTree,
+    button_to_press, inspect_modal, modal_gone, window_gone, ModalInspection, SheetTree,
     call_deadline, call_timeout, chat_window_check, check_search_toolbar_geometry,
     close_allowed_composers, is_macos_self_alias, member_item, member_limit_stop,
     parse_member_button, read_timeout, readable_transcript_check, resolve_self_menu_outcome,
@@ -724,13 +724,22 @@ impl LiveSheets {
     fn string(el: &CfRef, name: &str) -> Option<String> {
         Some(Self::copy(el, name)?.and_then(|v| cf_to_string(v.as_ptr())).unwrap_or_default())
     }
+    /// An element-list attribute that must be read for real (a missing value is a failure).
+    fn children_of(el: &CfRef, name: &str) -> Option<Vec<CfRef>> {
+        let value = Self::copy(el, name)??;
+        // A value that is not a list is a failed lookup too, never an empty one.
+        if unsafe { CFGetTypeID(value.as_ptr()) != CFArrayGetTypeID() } {
+            return None;
+        }
+        Some(cf_to_elements(value.as_ptr()))
+    }
 }
 
 impl SheetTree for LiveSheets {
     type El = CfRef;
     // Children and role must be read for real: a missing value there is a failed lookup.
     fn children(&self, el: &CfRef) -> Option<Vec<CfRef>> {
-        Self::copy(el, "AXChildren")?.map(|v| cf_to_elements(v.as_ptr()))
+        Self::children_of(el, "AXChildren")
     }
     fn role(&self, el: &CfRef) -> Option<String> {
         Self::copy(el, "AXRole")?.and_then(|v| cf_to_string(v.as_ptr()))
@@ -744,6 +753,13 @@ impl SheetTree for LiveSheets {
             return Some(title);
         }
         Self::string(el, "AXDescription")
+    }
+    // The window list must be read for real; a title may be missing (an untitled window).
+    fn windows(&self, app: &CfRef) -> Option<Vec<CfRef>> {
+        Self::children_of(app, "AXWindows")
+    }
+    fn title(&self, el: &CfRef) -> Option<String> {
+        Self::string(el, "AXTitle")
     }
 }
 
@@ -2382,8 +2398,21 @@ impl ControlCtx {
         let close = Self::attr(&target, "AXCloseButton")
             .ok_or_else(|| KaxError::blocked("close_button_unavailable"))?;
         let dismissed = dismiss_button.is_some();
-        if let Some(button) = &dismiss_button {
-            self.act(button, "AXPress")?;
+        if dismissed {
+            // Read the sheet again right before pressing: press only the same simple sheet the
+            // label was checked against, and its button as read now.
+            let Some(before) = inspection.as_ref() else {
+                return Err(KaxError::blocked("modal_changed_before_press"));
+            };
+            let button = match button_to_press(&LiveSheets, &target, before) {
+                Ok(button) => button,
+                Err(now) => {
+                    // No `modal` here means the sheet went away on its own.
+                    self.modal = now.as_ref().map(modal_report);
+                    return Err(KaxError::blocked("modal_changed_before_press"));
+                }
+            };
+            self.act(&button, "AXPress")?;
             // Gone only when the window's children were read and no sheet is among them. A
             // window that closed itself on the press is done.
             let until = self.deadline.min(Instant::now() + Duration::from_millis(1500));
@@ -2391,7 +2420,7 @@ impl ControlCtx {
                 if modal_gone(&LiveSheets, &target) == Some(true) {
                     break;
                 }
-                if !Self::elements(application, "AXWindows").iter().any(|w| Self::string(w, "AXTitle") == title) {
+                if window_gone(&LiveSheets, application, title) {
                     let mut m = Map::new();
                     m.insert("status".to_string(), json!("ok"));
                     m.insert("windowTitle".to_string(), json!(title));
@@ -2410,10 +2439,16 @@ impl ControlCtx {
         self.act(&close, "AXPress")?;
         let until = self.deadline.min(Instant::now() + Duration::from_millis(1500));
         while Instant::now() < until {
-            if !Self::elements(application, "AXWindows")
-                .iter()
-                .any(|w| Self::string(w, "AXTitle") == title)
-            {
+            // After a sheet was dismissed the close is confirmed strictly (a failed lookup is not
+            // closed), since the result also claims the dismissal; a plain close is as before.
+            let gone = if dismissed {
+                window_gone(&LiveSheets, application, title)
+            } else {
+                !Self::elements(application, "AXWindows")
+                    .iter()
+                    .any(|w| Self::string(w, "AXTitle") == title)
+            };
+            if gone {
                 let mut m = Map::new();
                 m.insert("status".to_string(), json!("ok"));
                 m.insert("windowTitle".to_string(), json!(title));
@@ -3415,6 +3450,9 @@ impl MacosAxDriver {
                 let mut m = Map::new();
                 m.insert("status".to_string(), json!("blocked"));
                 m.insert("reason".to_string(), json!(reason));
+                if let Some(modal) = ctx.modal.take() {
+                    m.insert("modal".to_string(), modal);
+                }
                 m
             }
             Err(_) => {
@@ -4127,7 +4165,8 @@ impl MacosAxDriver {
                 m.insert("reason".to_string(), json!(reason));
                 m.insert("windowTitle".to_string(), json!(title));
                 m.insert("windowOpened".to_string(), json!(window_opened));
-                if let Some(modal) = ctx.modal.take() {
+                // `modal` belongs only to a sheet block (not to `opened_window_not_observed`).
+                if let Some(modal) = ctx.modal.take().filter(|_| reason == "modal_dialog_present") {
                     m.insert("modal".to_string(), modal);
                 }
                 return Ok(m);

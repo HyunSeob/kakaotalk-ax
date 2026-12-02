@@ -327,7 +327,7 @@ fn fastmcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "kakaotalk_ax_close",
-            "description": "정확한 대상 대화창만 닫습니다. 방 나가기·앱 종료가 아닙니다. 기존 초안이 있으면 보존하고 중단합니다.\n대화창에 안내 시트가 떠 있으면 modal_dialog_present와 함께 modal(texts·buttons·dismissible)을 줍니다. 시트 문구를 보고 눌러도 되면 dismiss_modal에 그 버튼 라벨(예: \"확인\")을 정확히 넘기세요. dismissible이 true이고 라벨이 같을 때만 그 버튼을 누르고 닫습니다(modalDismissed). macOS 전용.",
+            "description": "정확한 대상 대화창만 닫습니다. 방 나가기·앱 종료가 아닙니다. 기존 초안이 있으면 보존하고 중단합니다.\n대화창에 안내 시트가 떠 있으면 modal_dialog_present와 함께 modal(texts·buttons·dismissible)을 줍니다. 시트 문구를 보고 눌러도 되면 dismiss_modal에 그 버튼 라벨(예: \"확인\")을 정확히 넘기세요. dismissible이 true이고 라벨이 같을 때만, 누르기 직전에 시트를 다시 읽어 그대로일 때 그 버튼을 누르고 닫습니다(modalDismissed). 시트가 그사이 바뀌면 누르지 않고 modal_changed_before_press(modal이 없으면 시트가 스스로 사라진 것)입니다. macOS 전용.",
             "inputSchema": {
                 "type": "object",
                 "title": "kakaotalk_ax_closeArguments",
