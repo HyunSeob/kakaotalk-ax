@@ -1175,3 +1175,141 @@ pub fn optional_failures_json(map: &HashMap<String, usize>) -> Value {
     }
     Value::Object(out)
 }
+
+/// Read access to a window's sheets for [`inspect_modal`] and [`modal_gone`]. Every lookup
+/// says whether it succeeded (`None`: the AX call failed), so a failed lookup is never mistaken
+/// for "no button" or "no sheet".
+pub trait SheetTree {
+    type El: Clone;
+    fn children(&self, el: &Self::El) -> Option<Vec<Self::El>>;
+    fn role(&self, el: &Self::El) -> Option<String>;
+    /// A static text's value.
+    fn text(&self, el: &Self::El) -> Option<String>;
+    /// A button's label: its title, else its description.
+    fn label(&self, el: &Self::El) -> Option<String>;
+    /// The application's windows.
+    fn windows(&self, app: &Self::El) -> Option<Vec<Self::El>>;
+    /// A window's title.
+    fn title(&self, el: &Self::El) -> Option<String>;
+}
+
+/// What a sheet or dialog directly in a window shows, read only. `dismissible` is true only for
+/// exactly one such sheet holding exactly one button and nothing else that takes input (texts
+/// and images aside), every lookup having succeeded; `button` is that button.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModalInspection<E> {
+    pub texts: Vec<String>,
+    pub buttons: Vec<String>,
+    pub dismissible: bool,
+    pub button: Option<E>,
+}
+
+const MODAL_ROLES: &[&str] = &["AXSheet", "AXDialog"];
+const MODAL_CONTAINERS: &[&str] = &["AXGroup", "AXScrollArea", "AXLayoutArea"];
+
+/// The sheets and dialogs directly in `window`, or `None` when a lookup failed.
+fn direct_modals<T: SheetTree>(tree: &T, window: &T::El) -> Option<Vec<T::El>> {
+    let mut out = Vec::new();
+    for child in tree.children(window)? {
+        if MODAL_ROLES.contains(&tree.role(&child)?.as_str()) {
+            out.push(child);
+        }
+    }
+    Some(out)
+}
+
+/// Reports the sheet(s) directly in `window`; `None` when there is none (a blocking dialog
+/// elsewhere is not described). Any failed lookup makes the result not dismissible.
+pub fn inspect_modal<T: SheetTree>(tree: &T, window: &T::El) -> Option<ModalInspection<T::El>> {
+    fn walk<T: SheetTree>(
+        tree: &T,
+        el: &T::El,
+        depth: usize,
+        out: &mut ModalInspection<T::El>,
+        buttons: &mut Vec<T::El>,
+    ) -> bool {
+        let Some(children) = tree.children(el) else { return false };
+        let mut ok = true;
+        for child in children {
+            match tree.role(&child).as_deref() {
+                None => ok = false,
+                Some("AXStaticText") => match tree.text(&child) {
+                    Some(t) => out.texts.push(t),
+                    None => ok = false,
+                },
+                Some("AXButton") => match tree.label(&child) {
+                    Some(l) => {
+                        out.buttons.push(l);
+                        buttons.push(child);
+                    }
+                    None => ok = false,
+                },
+                Some("AXImage") => {}
+                Some(r) if MODAL_CONTAINERS.contains(&r) && depth < 6 => {
+                    ok &= walk(tree, &child, depth + 1, out, buttons);
+                }
+                // A field, checkbox, menu, … (or a container too deep): not a simple notice.
+                Some(_) => ok = false,
+            }
+        }
+        ok
+    }
+    let mut out = ModalInspection { texts: Vec::new(), buttons: Vec::new(), dismissible: false, button: None };
+    let Some(modals) = direct_modals(tree, window) else {
+        // The window's own children could not be read: nothing can be described or pressed.
+        return Some(out);
+    };
+    if modals.is_empty() {
+        return None;
+    }
+    let mut buttons = Vec::new();
+    let mut ok = true;
+    for modal in &modals {
+        ok &= walk(tree, modal, 0, &mut out, &mut buttons);
+    }
+    out.texts.retain(|t| !t.trim().is_empty());
+    out.dismissible = ok && modals.len() == 1 && buttons.len() == 1;
+    if out.dismissible {
+        out.button = buttons.into_iter().next();
+    }
+    Some(out)
+}
+
+/// Whether `window` has no sheet or dialog directly in it: `Some(true)` only when its children
+/// were read and none is one; `None` when a lookup failed (never taken as gone).
+pub fn modal_gone<T: SheetTree>(tree: &T, window: &T::El) -> Option<bool> {
+    Some(direct_modals(tree, window)?.is_empty())
+}
+
+/// Reads `window`'s sheet again right before pressing and returns the button to press: the
+/// button as read now, only when the sheet is still dismissible with the same texts and buttons
+/// the caller's label was checked against. Otherwise `Err` with what the window shows now
+/// (`None`: no sheet any more), and nothing is to be pressed; a failed lookup is never the same.
+pub fn button_to_press<T: SheetTree>(
+    tree: &T,
+    window: &T::El,
+    before: &ModalInspection<T::El>,
+) -> std::result::Result<T::El, Option<ModalInspection<T::El>>> {
+    let now = inspect_modal(tree, window);
+    let unchanged = now.as_ref().is_some_and(|now| {
+        before.dismissible && now.dismissible && now.texts == before.texts && now.buttons == before.buttons
+    });
+    match now {
+        Some(ModalInspection { button: Some(button), .. }) if unchanged => Ok(button),
+        other => Err(other),
+    }
+}
+
+/// Whether the window titled `title` is gone from `app`: only when the window list and every
+/// window's title were read and none is `title` (a failed lookup is never taken as closed).
+pub fn window_gone<T: SheetTree>(tree: &T, app: &T::El, title: &str) -> bool {
+    let Some(windows) = tree.windows(app) else { return false };
+    let mut titles = Vec::with_capacity(windows.len());
+    for window in &windows {
+        match tree.title(window) {
+            Some(t) => titles.push(t),
+            None => return false,
+        }
+    }
+    !titles.iter().any(|t| t == title)
+}
