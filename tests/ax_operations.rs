@@ -329,6 +329,15 @@ fn process_lock_rejects_concurrent_holder() {
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("ui");
+
+    // Spawning copies this process's open descriptors into the child until it execs, including
+    // the `.lock` file another test thread holds in its own temp dir at that moment. flock locks
+    // belong to the open file, so that test's next `ui_session` right after releasing would
+    // fail with "in progress" while the copy lives. Other tests open `.lock` only while holding
+    // the in-process UI mutex (and close it before releasing the mutex), so holding the mutex
+    // here, through a UI session on an unrelated root, keeps their lock files out of the child.
+    let quiet_root = dir.path().join("spawn-guard");
+    let spawn_guard = ui_session(&quiet_root).unwrap();
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "hold_ui_lock_child_helper", "--ignored", "--nocapture"])
         .env("KAX_TEST_UI_LOCK_ROOT", &root)
@@ -347,6 +356,8 @@ fn process_lock_rejects_concurrent_holder() {
             break;
         }
     }
+    // The child is running its own image now: no copied descriptor is left in it.
+    drop(spawn_guard);
 
     // While child process holds the UI lock, another process cannot acquire it.
     let err = ProcessLock::acquire(&root, "Another KakaoTalk AX operation is in progress")
