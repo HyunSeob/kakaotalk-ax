@@ -1125,3 +1125,22 @@ fn require_self_propagates_verified_window_identity_and_blocks_if_changed_at_dis
     assert_eq!(blocked["reason"], "target_room_window_changed");
     assert_eq!(*driver.sends.lock().unwrap(), 0);
 }
+
+#[test]
+fn open_friend_chat_validates_the_name_and_passes_it_to_the_driver() {
+    let (driver, engine, _dir) = setup();
+    for bad in ["", "   ", "이동\n학"] {
+        let err = engine.open_friend_chat(bad).unwrap_err();
+        assert!(matches!(err, KaxError::Validation(_)), "{bad:?}");
+    }
+    assert!(driver.state.lock().unwrap().controls.is_empty());
+
+    let out = engine.open_friend_chat("이동학").unwrap();
+    assert_eq!(out["status"], "ok");
+    let st = driver.state.lock().unwrap();
+    let (action, args) = st.controls.last().unwrap();
+    assert_eq!(action, "open_friend");
+    assert_eq!(args.get("friendName"), Some(&json!("이동학")));
+    // Only the Friends list path runs: no room search or room open on the way.
+    assert_eq!(st.controls.len(), 1);
+}

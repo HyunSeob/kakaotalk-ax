@@ -1,4 +1,4 @@
-//! Windows KakaoTalk PC backend implementing all 15 `KakaoBackend` tools via `Win32Api`,
+//! Windows KakaoTalk PC backend implementing the `KakaoBackend` tools via `Win32Api` (`open_friend_chat` is unsupported),
 //! `ClipboardBackend`, and `OcrBackend`.
 
 use std::collections::{HashMap, HashSet};

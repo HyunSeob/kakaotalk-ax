@@ -18,6 +18,7 @@ use serde_json::{json, Map, Value};
 
 use crate::ax_core::AxDriver;
 use crate::error::{KaxError, Result};
+use crate::macos_friend_chat::{open_friend_chat_flow, FriendChatUi, Pane, FRIEND_DISPLAY_NAME_ID, MAX_FRIEND_ROWS};
 use crate::macos_rows::{centered_layout, own_side_layout, row_shape, LayoutNeed, SenderContext};
 use crate::macos_ax_logic::{
     button_to_press, inspect_modal, modal_gone, window_gone, ModalInspection, SheetTree,
@@ -3131,6 +3132,180 @@ static VERIFIED_SELF_WINDOWS: OnceLock<Mutex<HashMap<String, VerifiedSelfWindow>
     OnceLock::new();
 static VERIFIED_SELF_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Whole-call deadline of `open_friend_chat`: pane switches, the search reload (up to 3 s), the
+/// menu and the new chat window (up to 4 s) do not fit the usual 8 s control budget.
+const FRIEND_CHAT_DEADLINE: Duration = Duration::from_secs(20);
+
+/// The live app for [`open_friend_chat_flow`], built on [`ControlCtx`]'s pane, search and focus
+/// helpers (the same ones the room list and the self-chat path use).
+struct LiveFriendUi<'a> {
+    ctx: &'a mut ControlCtx,
+    app: CfRef,
+}
+
+impl LiveFriendUi<'_> {
+    fn main(&self) -> Result<CfRef> {
+        ControlCtx::main_window(&self.app)
+    }
+
+    fn children_with_role(el: &CfRef, role: &str) -> Vec<CfRef> {
+        ControlCtx::elements(el, "AXChildren")
+            .into_iter()
+            .filter(|c| ControlCtx::string(c, "AXRole") == role)
+            .collect()
+    }
+}
+
+impl FriendChatUi for LiveFriendUi<'_> {
+    type El = CfRef;
+
+    fn windows(&mut self) -> Result<Vec<CfRef>> {
+        Ok(ControlCtx::elements(&self.app, "AXWindows"))
+    }
+
+    fn is_main(&mut self, window: &CfRef) -> bool {
+        ControlCtx::string(window, "AXIdentifier") == "Main Window"
+    }
+
+    fn title(&mut self, window: &CfRef) -> String {
+        ControlCtx::string(window, "AXTitle")
+    }
+
+    fn same(&self, a: &CfRef, b: &CfRef) -> bool {
+        ax_equal(a, b)
+    }
+
+    fn current_pane(&mut self) -> Option<Pane> {
+        let main = self.main().ok()?;
+        [Pane::Friends, Pane::Chats, Pane::More]
+            .into_iter()
+            .find(|p| ControlCtx::pane_matches(&main, p.labels()))
+    }
+
+    fn switch_pane(&mut self, pane: Pane) -> Result<()> {
+        let (unavailable, not_unique, not_observed) = match pane {
+            Pane::Friends => ("friends_menu_unavailable", "friends_menu_not_unique", "friends_pane_not_observed"),
+            Pane::Chats => ("chats_menu_unavailable", "chats_menu_not_unique", "chats_pane_not_observed"),
+            Pane::More => ("more_menu_unavailable", "more_menu_not_unique", "more_pane_not_observed"),
+        };
+        self.ctx
+            .ensure_pane(&self.app, pane.labels(), unavailable, not_unique, not_observed)
+            .map(|_| ())
+    }
+
+    fn search_fields(&mut self) -> Result<Vec<CfRef>> {
+        let main = self.main()?;
+        self.ctx.room_search_fields(&main)
+    }
+
+    fn field_value(&mut self, field: &CfRef) -> String {
+        ControlCtx::string(field, "AXValue")
+    }
+
+    fn open_search(&mut self) -> Result<CfRef> {
+        let main = self.main()?;
+        self.ctx.search_field(&main, true)
+    }
+
+    fn set_search(&mut self, field: &CfRef, value: &str) -> Result<()> {
+        self.ctx.set_search_value(field, value)?;
+        if ControlCtx::action_names(field).iter().any(|a| a == "AXConfirm") {
+            self.ctx.act(field, "AXConfirm")?;
+        }
+        Ok(())
+    }
+
+    fn close_search(&mut self) -> Result<()> {
+        let main = self.main()?;
+        self.ctx.close_room_search(&main)
+    }
+
+    fn friend_rows(&mut self) -> Result<Vec<CfRef>> {
+        let main = self.main()?;
+        let outlines: Vec<CfRef> = self
+            .ctx
+            .nodes(&main, false, 0)?
+            .into_iter()
+            .filter(|n| ControlCtx::string(n, "AXRole") == "AXOutline")
+            .collect();
+        if outlines.len() != 1 {
+            return Err(KaxError::blocked("friend_list_not_unique"));
+        }
+        // Count first: a huge list is not copied.
+        if ControlCtx::reported_row_count(&outlines[0]).is_some_and(|n| n > MAX_FRIEND_ROWS) {
+            return Err(KaxError::blocked("friend_list_limit"));
+        }
+        Ok(ControlCtx::elements(&outlines[0], "AXRows"))
+    }
+
+    fn row_level(&mut self, row: &CfRef) -> Option<i64> {
+        ControlCtx::attr(row, "AXDisclosureLevel").and_then(|v| cf_to_i64(v.as_ptr()))
+    }
+
+    fn cells(&mut self, row: &CfRef) -> Vec<CfRef> {
+        Self::children_with_role(row, "AXCell")
+    }
+
+    fn display_names(&mut self, cell: &CfRef) -> Vec<String> {
+        Self::children_with_role(cell, "AXStaticText")
+            .into_iter()
+            .filter(|t| ControlCtx::string(t, "AXIdentifier") == FRIEND_DISPLAY_NAME_ID)
+            .map(|t| ControlCtx::string(&t, "AXValue"))
+            .collect()
+    }
+
+    fn actions(&mut self, el: &CfRef) -> Vec<String> {
+        ControlCtx::action_names(el)
+    }
+
+    fn menus(&mut self, cell: &CfRef) -> Vec<CfRef> {
+        Self::children_with_role(cell, "AXMenu")
+    }
+
+    fn menu_items(&mut self, menu: &CfRef) -> Vec<(CfRef, String, bool)> {
+        Self::children_with_role(menu, "AXMenuItem")
+            .into_iter()
+            .map(|item| {
+                let title = ControlCtx::string(&item, "AXTitle");
+                let enabled = ControlCtx::attr(&item, "AXEnabled").and_then(|v| cf_to_bool(v.as_ptr())) == Some(true);
+                (item, title, enabled)
+            })
+            .collect()
+    }
+
+    fn perform(&mut self, el: &CfRef, action: &str) -> Result<()> {
+        self.ctx.act(el, action)
+    }
+
+    fn focus_main(&mut self) -> Result<()> {
+        let main = self.main()?;
+        self.ctx.focus_main_for_self_menu(&self.app, &main).map(|_| ())
+    }
+
+    fn focused_window(&mut self) -> Option<CfRef> {
+        ControlCtx::attr(&self.app, "AXFocusedWindow").or_else(|| ControlCtx::attr(&self.app, "AXMainWindow"))
+    }
+
+    fn has_composer(&mut self, window: &CfRef) -> Result<bool> {
+        self.ctx.chat_window_shape(window).map(|(_, c)| c)
+    }
+
+    fn raise(&mut self, window: &CfRef) -> Result<()> {
+        if ControlCtx::action_names(window).iter().any(|a| a == "AXRaise") {
+            self.ctx.act(window, "AXRaise")?;
+        }
+        Ok(())
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn pause(&mut self) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn register_verified_self_window(pid: i32, title: &str, window: CfRef) -> String {
     let seq = VERIFIED_SELF_SEQ.fetch_add(1, Ordering::Relaxed);
     let token = format!("macos-self-ax:{pid}:{seq}");
@@ -3897,10 +4072,17 @@ impl MacosAxDriver {
                     | "search_rooms"
                     | "members"
                     | "folders"
+                    | "open_friend"
             ) {
                 return Err(KaxError::blocked("invalid_control_request"));
             }
             let (application, pid) = Self::make_application(0.2)?;
+            if command == "open_friend" {
+                let name = args.get("friendName").and_then(|v| v.as_str()).unwrap_or("");
+                ctx.deadline = ctx.started + FRIEND_CHAT_DEADLINE;
+                let mut ui = LiveFriendUi { ctx: &mut ctx, app: application };
+                return open_friend_chat_flow(&mut ui, name);
+            }
             let title = args
                 .get("windowTitle")
                 .and_then(|v| v.as_str())

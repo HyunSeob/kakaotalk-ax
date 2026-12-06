@@ -1,4 +1,4 @@
-//! Shared KakaoTalk AX core: 15-tool trait, row classification, snapshot hashing,
+//! Shared KakaoTalk AX core: 16-tool trait, row classification, snapshot hashing,
 //! pagination, search, batch read, and idempotent send engine.
 
 use std::collections::{HashMap, HashSet};
@@ -26,7 +26,7 @@ use crate::validation::{
     validate_snapshot_id_required, validate_title, validate_wait_seconds,
 };
 
-/// Unified 15-tool + build backend interface implemented by both macOS AX and Windows Win32.
+/// Unified 16-tool + build backend interface implemented by both macOS AX and Windows Win32.
 pub trait KakaoBackend: Send + Sync {
     fn build(&self, kind: &str) -> Result<Value>;
     fn windows(&self) -> Result<Value>;
@@ -37,6 +37,12 @@ pub trait KakaoBackend: Send + Sync {
     fn folders(&self) -> Result<Value>;
     fn search_rooms(&self, query: &str) -> Result<Value>;
     fn open_room(&self, window_title: &str, require_self: bool) -> Result<Value>;
+    /// Opens the 1:1 chat window of the friend named exactly `friend_name` from the Friends list
+    /// (macOS), also for a friend without a chat room yet. Never sends anything.
+    fn open_friend_chat(&self, friend_name: &str) -> Result<Value> {
+        let _ = friend_name;
+        Ok(json!({"status": "blocked", "reason": "open_friend_chat_unsupported", "databaseCalls": 0}))
+    }
     fn close_room(&self, window_title: &str) -> Result<Value>;
     /// [`KakaoBackend::close_room`] that first presses the window's one sheet button labelled
     /// exactly `dismiss_modal` (macOS; only a sheet `modal.dismissible` describes).
@@ -125,6 +131,14 @@ pub trait KakaoBackend: Send + Sync {
         require_self: bool,
     ) -> Result<Value>;
     fn send_result(&self, operation_id: &str, wait_seconds: f64) -> Result<Value>;
+}
+
+/// A friend name as shown in the Friends list: non-empty, at most 4096 bytes, one line.
+pub fn validate_friend_name(name: &str) -> Result<()> {
+    if name.trim().is_empty() || name.len() > 4096 || name.contains(['\n', '\r']) {
+        return Err(KaxError::validation("An exact friend_name of 1..4096 UTF-8 bytes on one line is required"));
+    }
+    Ok(())
 }
 
 /// A room-list folder name as shown on its tab: non-empty, at most 200 bytes, no newlines.
@@ -1432,6 +1446,13 @@ impl<D: AxDriver + 'static> KakaoBackend for AxEngine<D> {
         out.insert("roomSearchRestored".to_string(), json!(restored_ok));
         out.insert("roomSearchWasOpen".to_string(), json!(prev_open));
         Ok(Value::Object(out))
+    }
+
+    fn open_friend_chat(&self, friend_name: &str) -> Result<Value> {
+        validate_friend_name(friend_name)?;
+        let mut args = Map::new();
+        args.insert("friendName".to_string(), json!(friend_name));
+        self.control_locked("open_friend", args)
     }
 
     fn close_room(&self, window_title: &str) -> Result<Value> {

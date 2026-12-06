@@ -148,9 +148,9 @@ fn run_session(backend: &dyn KakaoBackend, messages: &[Value], handshake: bool) 
 }
 
 #[test]
-fn server_exposes_exact_15_tools_and_annotations() {
+fn server_exposes_exact_16_tools_and_annotations() {
     let tools = tool_definitions();
-    assert_eq!(tools.len(), 15);
+    assert_eq!(tools.len(), 16);
     let expected: HashSet<&str> = [
         "kakaotalk_ax_windows",
         "kakaotalk_ax_read",
@@ -159,6 +159,7 @@ fn server_exposes_exact_15_tools_and_annotations() {
         "kakaotalk_ax_folders",
         "kakaotalk_ax_search_rooms",
         "kakaotalk_ax_open",
+        "kakaotalk_ax_open_friend",
         "kakaotalk_ax_close",
         "kakaotalk_ax_members",
         "kakaotalk_ax_read_many",
@@ -199,7 +200,7 @@ fn server_exposes_exact_15_tools_and_annotations() {
         ])
     );
 
-    // macOS FastMCP profile exposes outputSchema and inputSchema.title on all 15 tools
+    // macOS FastMCP profile exposes outputSchema and inputSchema.title on all 16 tools
     for tool in tool_definitions_for(McpProtocolStyle::MacFastMcp) {
         let name = tool["name"].as_str().unwrap();
         assert!(
@@ -246,7 +247,7 @@ fn lifecycle_schemas_annotations_and_utf8_content() {
     );
     assert_eq!(replies[0]["result"]["protocolVersion"], "2025-11-25");
     let listed = replies[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(listed.len(), 15);
+    assert_eq!(listed.len(), 16);
     let call_res = &replies[2]["result"];
     assert_eq!(call_res["isError"], false);
     if McpProtocolStyle::platform_default() == McpProtocolStyle::MacFastMcp {
@@ -713,4 +714,40 @@ fn load_more_returns_a_summary_unless_items_are_requested() {
     )
     .unwrap();
     assert_eq!(full, json!({"status": "ok"}));
+}
+
+#[test]
+fn open_friend_tool_and_cli_method_reach_the_backend() {
+    use kakaotalk_ax::mcp::dispatch_method;
+    use serde_json::Map;
+
+    let tools = tool_definitions();
+    let tool = tools.iter().find(|t| t["name"] == "kakaotalk_ax_open_friend").unwrap();
+    assert_eq!(tool["inputSchema"]["required"], json!(["friend_name"]));
+    assert_eq!(tool["annotations"]["readOnlyHint"], false);
+
+    // A backend without the Friends list path (Windows) says so instead of failing.
+    let backend = MockMcpBackend::new();
+    let mut args = Map::new();
+    args.insert("friend_name".to_string(), json!("이동학"));
+    let out = dispatch_method(&backend, "open_friend_chat", &args).unwrap();
+    assert_eq!(out["status"], "blocked");
+    assert_eq!(out["reason"], "open_friend_chat_unsupported");
+
+    let replies = run_session(
+        &backend,
+        &[json!({
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "kakaotalk_ax_open_friend", "arguments": {"friend_name": "이동학"}}
+        })],
+        true,
+    );
+    let res = &replies.last().unwrap()["result"];
+    assert_eq!(res["isError"], false);
+    assert!(res["content"][0]["text"].as_str().unwrap().contains("open_friend_chat_unsupported"));
+
+    // The argument is required.
+    let err = dispatch_method(&backend, "open_friend_chat", &Map::new()).unwrap_err();
+    assert_eq!(err.error_type(), "TypeError");
 }

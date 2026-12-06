@@ -1,6 +1,6 @@
 # 카카오톡 네이티브 헬퍼 API (`kax`)
 
-전체 API는 아래 15개 AX 도구다.
+전체 API는 아래 16개 AX 도구다.
 단일 네이티브 바이너리 `kax`가 macOS에서는 Accessibility(AX)·ScreenCaptureKit·Vision OCR을, Windows에서는 Win32·클립보드·WinRT OCR을 직접 호출한다.
 
 | `kax ax-call` 메서드 | MCP 도구 (`kax mcp`) |
@@ -10,6 +10,7 @@
 | `folders` | `kakaotalk_ax_folders` |
 | `search_rooms` (`query`) | `kakaotalk_ax_search_rooms` |
 | `open_room` (`window_title`, `require_self=false`) | `kakaotalk_ax_open` |
+| `open_friend_chat` (`friend_name`) | `kakaotalk_ax_open_friend` |
 | `close_room` (`window_title`) | `kakaotalk_ax_close` |
 | `members` (`window_title`, `limit=1000`) | `kakaotalk_ax_members` |
 | `read_messages` (`window_title`, `limit=50`, `offset=0`, `snapshot_id=""`) | `kakaotalk_ax_read` |
@@ -43,6 +44,7 @@ macOS `members(window_title, limit=N)`은 열린 단체방 창의 `대화상대 
 
 macOS `rooms(scroll=true, limit=N)`은 채팅 목록을 맨 위부터 스크롤하며 `rowIndex` 기준으로 최대 N개(1~1000)를 모으고 원래 스크롤 위치로 되돌린다(`scope=scrolled_room_list`). `stopReason`은 `complete`·`limit`·`end_of_list`·`no_new_rows`·`user_scrolled`·`tool_call_time_limit` 중 하나이고, `historyComplete=true`는 `reportedRowCount`개를 모두 읽었고 도중에 목록이 바뀌지 않았다(`listChanged=false`)는 뜻이다. 사용자가 도중에 목록을 스크롤하면 멈추고 위치를 되돌리지 않는다(`userScrolled=true`). Windows는 `room_list_scroll_unsupported`로 막는다.
 macOS에서 `require_self=true`는 본인 배지가 있는 방을 목록에서 열어 실제 채팅 창을 확인한다. 목록에서 숨긴 자기 방은 친구 탭의 ‘내 기본프로필 → 나와의 채팅’으로 확인한다. 전송 직전에도 같은 창인지 검사한다.
+macOS `open_friend_chat(friend_name)`은 친구 목록에서 1:1 대화창을 연다. 채팅 목록에 방이 없는 친구에게 처음 보낼 때 `open_room`/`send_message`가 `room_not_in_exposed_list`로 멈추면 이 메서드로 창을 연 뒤 반환된 `windowTitle`로 `send_message`를 호출한다(두 단계로 나눠 전송 대상은 기존처럼 정확한 창 제목으로만 정한다). 친구 탭 검색창에 이름을 넣고(키 입력 없이 `AXSelectedText`) `Display Name`이 정확히 같은 친구가 하나일 때만 셀의 `AXShowMenu` → "채팅하기"를 누른다. 없으면 `friend_not_found`(본인은 친구 검색에 나오지 않음, 나와의 채팅은 `require_self=true`), 동명이인 `friend_name_ambiguous`, 목록 구조를 모르면 `friend_list_layout_unknown`, 메뉴 항목이 없으면 메뉴를 닫고 `friend_chat_menu_item_not_unique`다. 새 창 하나(또는 앱이 초점을 옮긴 기존 창)의 제목이 이름과 같아야 하며, 다르면 `friend_chat_title_mismatch`(`openedWindowTitle`, `windowOpened`), 같은 제목 창이 둘 이상이면 `target_room_window_ambiguous`다. 성공 결과는 `windowTitle`·`alreadyOpen`·`verifiedVia: "friends_chat_menu"`. 성공·실패 모두 친구 검색창(`friendSearchWasOpen`·`friendSearchRestored`)과 시작 탭(`startedPane`·`paneRestored`, 탭을 바꾼 경우만)을 되돌린다. 메시지는 보내지 않는다. Windows는 `open_friend_chat_unsupported`.
 Windows `rooms`와 `search_rooms`는 `PrintWindow`와 한국어 내장 OCR로 방 이름과 미리보기를 읽는다. 각 항목은 `rowIndex`, `textExact=false`, `source=windows_ocr`, 픽셀 기반 `unread`·`isSelf`를 제공한다.
 `require_self=true`는 공식 앱 내 프로필의 ‘나와의 채팅’ 동작으로 확인하며, Windows에서 본인 프로필명을 모를 때는 `open_room("나와의 채팅", require_self=true)`로 열어 실제 원문 `windowTitle`을 반환받을 수 있다(`send_message`는 항상 정확한 원문 제목만 허용).
 

@@ -103,6 +103,7 @@ kax ax-call send_result --args-file /absolute/path/result.json
 | 채팅방 폴더 목록 | `kakaotalk_ax_folders` |
 | 앱의 방 검색 | `kakaotalk_ax_search_rooms` |
 | 방 열기 / 창 닫기 | `kakaotalk_ax_open` / `kakaotalk_ax_close` |
+| 친구 목록에서 1:1 대화창 열기 (macOS) | `kakaotalk_ax_open_friend` |
 | 단체방 대화상대 목록 | `kakaotalk_ax_members` |
 | 이미지 첨부 읽기 | `kakaotalk_ax_read_attachment` |
 | 한 방 / 여러 방 읽기 | `kakaotalk_ax_read` / `kakaotalk_ax_read_many` |
@@ -110,13 +111,14 @@ kax ax-call send_result --args-file /absolute/path/result.json
 | 본문 검색 / 검색 닫기 | `kakaotalk_ax_search` / `kakaotalk_ax_close_search` |
 | 전송 / 결과 확인 | `kakaotalk_ax_send` / `kakaotalk_ax_send_result` |
 
-총 15개 AX 도구를 제공합니다. 저장소의 [카카오톡 에이전트 스킬](skills/kakaotalk-ax/SKILL.md)은 설치된 `kax` CLI와 MCP를 직접 사용합니다.
+총 16개 AX 도구를 제공합니다. 저장소의 [카카오톡 에이전트 스킬](skills/kakaotalk-ax/SKILL.md)은 설치된 `kax` CLI와 MCP를 직접 사용합니다.
 
 ## 메시지 전송과 안전장치
 
 - 명시적으로 요청받은 방과 본문에만 전송하세요. 요청별 `operation_id`(1~128자 영문·숫자·`_.:-`)를 한 번 정하고 보관합니다.
 - Windows에서 전송할 때는 이미 열린 창의 `GetWindowTextW` 원문 제목을 사용합니다. macOS는 전송 전에 방을 열 수 있습니다.
 - 본인 채팅은 `open_room(window_title, require_self=true)`로 열고, 전송에도 `require_self=true`를 지정합니다.
+- 채팅 목록에 아직 방이 없는 친구(처음 1:1로 보내는 상대)는 `open_room`이 `room_not_in_exposed_list`로 멈춥니다. 이때 macOS에서 `open_friend_chat(friend_name)`(`kakaotalk_ax_open_friend`)으로 친구 목록에서 1:1 대화창을 연 뒤, 반환된 `windowTitle`로 `send_message`를 호출합니다. 자세한 동작은 아래 "친구 목록에서 1:1 대화창 열기"를 참고하세요.
 - 동명 방·기존 초안·확인할 수 없는 대상은 중단합니다. Windows는 로그인·잠금·모달 상태와 사용자 실시간 입력(`user_input_active`)도 확인합니다.
 - 전송 요청은 본문 해시와 함께 본인 전용 파일(`0600`)에 먼저 기록합니다. 같은 ID는 다시 보내지 않으며, 다른 방이나 본문에 재사용하면 거부합니다.
 - `observed_in_ax`는 새 본문과 빈 입력창을 관찰했다는 뜻이며 작성자·서버 ACK·읽음 확인이 아닙니다. 이모지 하나만 보낸 경우는 큰 이미지 행으로 관찰하며 `reason`이 `new_emoji_image_row_and_empty_composer`입니다. `outcome_unknown`이나 타임아웃에서는 새 ID로 재발송하지 말고 원래 ID로 `send_result`만 조회하세요.
@@ -129,6 +131,7 @@ kax ax-call send_result --args-file /absolute/path/result.json
 - `members`는 열린 단체방(일반·팀·오픈채팅) 창의 `대화상대 N명` 버튼으로 목록을 열어 대화상대를 읽고 다시 닫습니다(macOS). 항목은 `name`, `rowIndex`, `isSelf`, `role`(`owner`=방장·팀장, `staff`=부방장, `null`), `badges`이고, `memberCount`(버튼의 인원 수)와 `complete`로 전부 읽었는지 확인합니다. 읽지 못한 행은 `skippedRows`로 세고, 한 행이 읽기 한도(`KAX_READ_TIMEOUT_SECS`)를 넘기면 그때까지 읽은 대화상대와 함께 `stopReason=member_row_stalled`로 끝납니다. 목록이 열려 있는 동안에도 같은 방의 읽기·검색은 목록 팝오버를 대화 표로 착각하지 않습니다. 화면 밖 행도 한 명에 약 15ms라 스크롤하지 않습니다. 1:1방·나와의 채팅은 `member_list_unavailable`, Windows는 `member_list_unsupported`입니다.
 - 채팅방 폴더(macOS): `folders`는 폴더 이름·폴더별 안 읽은 메시지 수·선택된 폴더를 돌려주고, `rooms(folder="안읽음")`은 그 폴더로 바꿔 읽은 뒤 원래 폴더로 되돌립니다(`folderChanged`, `folderRestored`). 폴더 전환은 `AXSelectedChildren`으로 하며 마우스를 쓰지 않고, 방 목록이 실제로 바뀐 것을 확인한 뒤에 읽습니다(확인되지 않으면 `room_folder_reload_not_observed`). 폴더를 바꾼 뒤에는 읽기가 실패해도 원래 폴더로 되돌리고(최대 3초, 호출 한도를 조금 넘을 수 있음) 그 결과를 `folderRestored`로 알립니다. 원래 폴더의 스크롤 위치도 되돌립니다. 현재 폴더를 알 수 없으면 아무것도 바꾸지 않고 `room_folder_selection_unknown`입니다. 폴더 탭의 수를 못 읽으면 `unread`는 `null`이고, 방 항목의 `unread`·`muted`·`pinned`도 행 표시를 해석하지 못하면 `null`입니다. 방 검색어가 들어가 있으면 `room_search_active`, 없는 폴더는 `folder_not_found`, Windows는 `folder_unsupported`입니다. `rooms` 항목에는 행에 표시된 `unread`(안 읽은 수), `memberCount`, `lastMessageTime`, `muted`(알림 끄기), `pinned`(핀)도 있습니다. 안 읽은 방은 `rooms(folder="안읽음")`으로 고른 뒤 `read_many`로 읽으면 됩니다(방을 열면 읽음 처리됩니다).
 - 메인 창 채팅방 검색 바(macOS): `rooms`·`search_rooms` 결과의 `searchOpen`이 검색 바가 열려 있는지 알려 줍니다. `search_rooms(query="")`는 검색어를 지우고 검색 바도 닫습니다(헤더의 검색 토글 버튼, 이미 닫혀 있으면 그대로). `open_room`(그리고 이를 쓰는 `read_many`·`search_messages`)이 방 검색을 쓴 뒤에는 원래 상태로 되돌립니다. 검색 바가 닫혀 있었으면 닫고, 열려 있었으면 원래 검색어로 열어 둡니다(`roomSearchWasOpen`, `roomSearchRestored`는 검색어와 열림 상태가 모두 같아야 `true`). 방 검색 결과가 화면에 보이는 행보다 많으면(예: 이름을 짓지 않은 단체방 `A, B`는 짧은 멤버 이름 때문에 다른 방도 많이 걸립니다) 결과 목록을 끝까지 스크롤해 읽고, 이름이 정확히 같은 방이 하나일 때만 그 행을 화면에 보이게 해서 엽니다. 같은 이름이 둘 이상이면 `target_room_name_ambiguous`, 결과를 끝까지 읽지 못했으면 `room_search_results_incomplete`로 멈추고, 옮긴 스크롤은 되돌립니다(`roomSearchScroll`에 읽은 결과 수와 연 행 번호가 나옵니다). 도구가 목록을 옮기고 기다리는 사이 사용자가 직접 스크롤하면 더 옮기지 않고 `room_list_moved_by_user`로 멈추며, 사용자가 옮긴 위치나 현재 위치를 읽지 못한 경우에는 되돌리지 않습니다(`roomRowScrollRestored: false`).
+- 친구 목록에서 1:1 대화창 열기(macOS): `open_friend_chat(friend_name)`(MCP `kakaotalk_ax_open_friend`)은 채팅 목록에 아직 방이 없는 친구도 열 수 있습니다. 친구 탭 헤더의 검색창에 이름을 넣고(`AXSelectedText`, 키 입력 없음), 결과에서 `Display Name`이 요청과 **정확히 같은 친구가 하나**일 때만 그 친구의 컨텍스트 메뉴(`AXShowMenu`)에서 "채팅하기"를 누릅니다(바로 아래의 숨김·삭제·차단은 누르지 않습니다). 마우스·더블클릭은 쓰지 않습니다. 없으면 `friend_not_found`(본인 프로필은 친구 검색에 나오지 않으므로 나와의 채팅은 `require_self=true`를 쓰세요), 동명이인이면 `friend_name_ambiguous`, 메뉴에 그 항목이 없으면 메뉴를 닫고 `friend_chat_menu_item_not_unique`입니다. 새로 열린 창 하나(또는 앱이 초점을 옮긴 기존 창)의 제목이 이름과 같아야 하고, 다르면 `friend_chat_title_mismatch`(`openedWindowTitle`, `windowOpened`), 같은 제목의 다른 창이 있으면 `target_room_window_ambiguous`입니다. 성공하면 `windowTitle`, `alreadyOpen`, `verifiedVia: "friends_chat_menu"`를 돌려줍니다. 성공·실패 모두 친구 검색창을 원래대로(닫혀 있었으면 닫고, 열려 있었으면 원래 검색어로) 되돌리고(`friendSearchWasOpen`, `friendSearchRestored`), 다른 탭에서 시작했으면 그 탭으로 돌아갑니다(`startedPane`, `paneRestored`). 메시지는 보내지 않으므로, 열린 뒤 그 `windowTitle`로 `send_message`를 호출합니다. 처음 연 빈 1:1 창은 메시지를 보내기 전까지 채팅 목록에 방을 만들지 않습니다. 영어 UI의 메뉴 이름("Chat")은 실측하지 않았습니다. Windows는 `open_friend_chat_unsupported`입니다.
 - `rooms`는 현재 보이는 행을 읽습니다. macOS에서 `scroll=true`를 주면 채팅 목록을 맨 위부터 한 페이지씩 스크롤하며 최대 `limit`개(기본 300, 최대 1000)를 모으고, 끝나면 원래 스크롤 위치로 되돌립니다(그동안 목록이 움직입니다). 결과의 `stopReason`(`complete`·`limit`·`end_of_list`·`no_new_rows`·`user_scrolled`·`tool_call_time_limit`), `historyComplete`, `listChanged`(도중에 새 메시지로 목록이 바뀜), `scrollRestored`로 끝까지 읽었는지 판단합니다. 화면 밖 행을 스크롤 없이 읽으면 행마다 AX 요청이 수 ms씩 걸려 훨씬 느립니다(방 695개 기준 이름만 20초, 스크롤은 약 6초). Windows는 `scroll`을 지원하지 않습니다(`room_list_scroll_unsupported`). Windows 목록의 방 이름·미리보기는 `source=windows_ocr`, `textExact=false`이며 안 읽음 표시는 빨간 배지 픽셀을 판독합니다.
 - `read_messages`는 열린 창의 macOS AX 노출 행 또는 Windows 클립보드 원문에서 최대 1000행을 수집합니다. 한 페이지에 반환하는 행 수(`limit`)는 1~500입니다.
 - `hasMore`는 수집한 스냅샷 안의 다음 페이지입니다. `nextOffset`과 `snapshotId`를 다음 호출에 전달하고, `snapshot_changed`면 첫 페이지부터 다시 읽으세요.
