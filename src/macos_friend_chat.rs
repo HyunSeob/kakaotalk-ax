@@ -145,6 +145,10 @@ fn list_signature<U: FriendChatUi>(ui: &mut U) -> Option<Vec<String>> {
 /// [`LIST_SETTLE_MIN`], then until it reads, differs from `before` and stayed the same for
 /// [`LIST_SETTLE_QUIET`]. `false` when that was not seen within [`LIST_SETTLE_MAX`]: the list
 /// may still show the previous query's results, so nothing may be decided from it.
+///
+/// A list from another query that slips through can only make the friend look missing
+/// (`friend_not_found`); it can never offer another person under the name or hide one of two
+/// homonyms, because homonyms share the name string: any query lists all of them or none.
 fn wait_list_settled<U: FriendChatUi>(ui: &mut U, before: &Option<Vec<String>>) -> bool {
     let started = ui.now();
     let mut current = list_signature(ui);
@@ -595,7 +599,12 @@ fn restore_search<U: FriendChatUi>(ui: &mut U, was_open: bool, query: &str) -> R
         _ => return Ok(false),
     };
     if ui.field_value(&field)? != query {
+        let before = list_signature(ui);
         ui.set_search(&field, query)?;
+        // Leave only once the list shows the restored query: the app applies a query after a
+        // delay, and a call right after this one must not read this call's results as the
+        // list "before" its own search (it would then never see its results arrive).
+        wait_list_settled(ui, &before);
     }
     let fields = ui.search_fields()?;
     Ok(fields.len() == 1 && ui.field_value(&fields[0])? == query)

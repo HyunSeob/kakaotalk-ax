@@ -643,3 +643,20 @@ fn a_spent_budget_still_puts_the_ui_back() {
     assert_eq!(out["friendSearchRestored"], true);
     assert_eq!(out["paneRestored"], true);
 }
+
+#[test]
+fn back_to_back_calls_with_a_slow_search_both_work() {
+    let mut app = FakeApp::new(&["이동학", "이민섭"]);
+    app.pane = Pane::Friends;
+    app.search = Some("이민섭".into());
+    // Each query shows its results one second after it is set.
+    app.search_delay_ticks = 20;
+    let first = run(&mut app, "이동학");
+    assert_eq!(first["status"], "ok", "{first:?}");
+    assert_eq!(first["friendSearchRestored"], true);
+    // Right away again: the restored query's results must already be shown.
+    let second = run(&mut app, "이동학");
+    assert_eq!(second["status"], "ok", "{second:?}");
+    assert_eq!(second["alreadyOpen"], true);
+    assert_eq!(app.search.as_deref(), Some("이민섭"));
+}
