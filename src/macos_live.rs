@@ -18,7 +18,10 @@ use serde_json::{json, Map, Value};
 
 use crate::ax_core::AxDriver;
 use crate::error::{KaxError, Result};
-use crate::macos_friend_chat::{open_friend_chat_flow, FriendChatUi, Pane, FRIEND_DISPLAY_NAME_ID, MAX_FRIEND_ROWS};
+use crate::macos_friend_chat::{
+    friend_avatar_flow, list_friends_flow, open_friend_chat_flow, FriendChatUi, FriendRowFacts, Pane,
+    FRIEND_DISPLAY_NAME_ID, FRIEND_STATUS_MESSAGE_ID, MAX_FRIEND_ROWS,
+};
 use crate::macos_rows::{centered_layout, own_side_layout, row_shape, LayoutNeed, SenderContext};
 use crate::macos_ax_logic::{
     button_to_press, inspect_modal, modal_gone, window_gone, ModalInspection, SheetTree,
@@ -545,6 +548,157 @@ unsafe fn sc_window_frame(sc_win: *mut c_void) -> CGRect {
             std::mem::transmute(objc_msgSend as *const ());
         f(sc_win, s)
     }
+}
+
+/// Captures the app window titled `title` (process `pid`) with ScreenCaptureKit at twice its
+/// point size and crops `rect` (screen points) from it. Blocked reasons start with `prefix`
+/// (`{prefix}_capture_timeout`, `_capture_window_not_unique`, `_not_fully_visible`,
+/// `_window_capture_failed`, `_crop_failed`).
+fn capture_window_crop(pid: i32, title: &str, rect: CGRect, prefix: &str) -> Result<CfRef> {
+    ensure_ns_application_shared();
+
+    // ScreenCaptureKit: SCShareableContent.getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:
+    let (tx, rx) = mpsc::channel::<Option<usize>>();
+    let content_block = RcBlock::new(move |content: *mut c_void, _err: *mut c_void| {
+        let retained = if content.is_null() {
+            None
+        } else {
+            unsafe { CFRetain(content as CFTypeRef) };
+            Some(content as usize)
+        };
+        let _ = tx.send(retained);
+    });
+    unsafe {
+        let sc_cls = cls("SCShareableContent");
+        let f: extern "C" fn(*mut c_void, *mut c_void, u8, u8, *const c_void) =
+            std::mem::transmute(objc_msgSend as *const ());
+        f(
+            sc_cls,
+            sel("getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:"),
+            1,
+            0,
+            &*content_block as *const _ as *const c_void,
+        );
+    }
+    let content_ptr = rx
+        .recv_timeout(Duration::from_secs(3))
+        .map_err(|_| KaxError::blocked(format!("{prefix}_capture_timeout")))?
+        .ok_or_else(|| KaxError::blocked(format!("{prefix}_capture_window_not_unique")))?;
+    let _content_guard = CfRef(content_ptr as CFTypeRef);
+
+    let (capture_win, window_rect) = unsafe {
+        let get_wins: extern "C" fn(*mut c_void, *mut c_void) -> CFArrayRef =
+            std::mem::transmute(objc_msgSend as *const ());
+        let wins = get_wins(content_ptr as *mut c_void, sel("windows"));
+        let mut cands = Vec::new();
+        if !wins.is_null() {
+            let cnt = CFArrayGetCount(wins);
+            let get_app: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            let get_pid: extern "C" fn(*mut c_void, *mut c_void) -> i32 =
+                std::mem::transmute(objc_msgSend as *const ());
+            let get_title: extern "C" fn(*mut c_void, *mut c_void) -> CFStringRef =
+                std::mem::transmute(objc_msgSend as *const ());
+            for i in 0..cnt {
+                let w = CFArrayGetValueAtIndex(wins, i) as *mut c_void;
+                let app = get_app(w, sel("owningApplication"));
+                if app.is_null() || get_pid(app, sel("processID")) != pid {
+                    continue;
+                }
+                let t = cf_to_string(get_title(w, sel("title"))).unwrap_or_default();
+                if t == title {
+                    cands.push(w);
+                }
+            }
+        }
+        if cands.len() != 1 {
+            return Err(KaxError::blocked(format!("{prefix}_capture_window_not_unique")));
+        }
+        let w = cands[0];
+        (w, sc_window_frame(w))
+    };
+
+    if !window_rect.contains(&rect) {
+        return Err(KaxError::blocked(format!("{prefix}_not_fully_visible")));
+    }
+
+    let captured_img: CGImageRef = unsafe {
+        let alloc: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let filter_alloc = alloc(cls("SCContentFilter"), sel("alloc"));
+        let init_filter: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void =
+            std::mem::transmute(objc_msgSend as *const ());
+        let filter = init_filter(
+            filter_alloc,
+            sel("initWithDesktopIndependentWindow:"),
+            capture_win,
+        );
+        let _filter_guard = CfRef(filter as CFTypeRef);
+
+        let cfg = alloc(alloc(cls("SCStreamConfiguration"), sel("alloc")), sel("init"));
+        let _cfg_guard = CfRef(cfg as CFTypeRef);
+        let set_usize: extern "C" fn(*mut c_void, *mut c_void, usize) =
+            std::mem::transmute(objc_msgSend as *const ());
+        let set_bool: extern "C" fn(*mut c_void, *mut c_void, u8) =
+            std::mem::transmute(objc_msgSend as *const ());
+        set_usize(cfg, sel("setWidth:"), (window_rect.size.width * 2.0) as usize);
+        set_usize(cfg, sel("setHeight:"), (window_rect.size.height * 2.0) as usize);
+        set_bool(cfg, sel("setShowsCursor:"), 0);
+        set_bool(cfg, sel("setScalesToFit:"), 1);
+        set_bool(cfg, sel("setIgnoreShadowsSingleWindow:"), 1);
+
+        let (tx2, rx2) = mpsc::channel::<Option<usize>>();
+        let cap_block = RcBlock::new(move |img: CGImageRef, _err: *mut c_void| {
+            let retained = if img.is_null() {
+                None
+            } else {
+                CGImageRetain(img);
+                Some(img as usize)
+            };
+            let _ = tx2.send(retained);
+        });
+        let sc_mgr = cls("SCScreenshotManager");
+        let cap_fn: extern "C" fn(
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+            *const c_void,
+        ) = std::mem::transmute(objc_msgSend as *const ());
+        cap_fn(
+            sc_mgr,
+            sel("captureImageWithFilter:configuration:completionHandler:"),
+            filter,
+            cfg,
+            &*cap_block as *const _ as *const c_void,
+        );
+        rx2.recv_timeout(Duration::from_secs(3))
+            .map_err(|_| KaxError::blocked(format!("{prefix}_window_capture_failed")))?
+            .ok_or_else(|| KaxError::blocked(format!("{prefix}_window_capture_failed")))?
+            as CGImageRef
+    };
+    let cap_guard = CfRef(captured_img);
+
+    let cap_w = unsafe { CGImageGetWidth(cap_guard.as_ptr()) } as f64;
+    let cap_h = unsafe { CGImageGetHeight(cap_guard.as_ptr()) } as f64;
+    let scale_x = cap_w / window_rect.size.width;
+    let scale_y = cap_h / window_rect.size.height;
+    let crop_rect = CGRect {
+        origin: CGPoint {
+            x: (rect.min_x() - window_rect.min_x()) * scale_x,
+            y: (rect.min_y() - window_rect.min_y()) * scale_y,
+        },
+        size: CGSize {
+            width: rect.size.width * scale_x,
+            height: rect.size.height * scale_y,
+        },
+    }
+    .integral();
+    let crop = unsafe { CGImageCreateWithImageInRect(cap_guard.as_ptr(), crop_rect) };
+    if crop.is_null() {
+        return Err(KaxError::blocked(format!("{prefix}_crop_failed")));
+    }
+    Ok(CfRef(crop))
 }
 
 fn encode_cgimage_png(image: CGImageRef) -> Result<Vec<u8>> {
@@ -3132,7 +3286,10 @@ static VERIFIED_SELF_WINDOWS: OnceLock<Mutex<HashMap<String, VerifiedSelfWindow>
     OnceLock::new();
 static VERIFIED_SELF_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Whole-call deadline of `open_friend_chat`: pane switches, the search reload (up to 3 s), the
+/// Accessibility descriptions of the profile thumbnail button in a Friends list cell.
+const FRIEND_PROFILE_LABELS: &[&str] = &["프로필", "Profile"];
+
+/// Whole-call deadline of `open_friend_chat` (also `friends` and `friend_avatar`): pane switches, the search reload (up to 3 s), the
 /// menu and the new chat window (up to 4 s) do not fit the usual 8 s control budget.
 const FRIEND_CHAT_DEADLINE: Duration = Duration::from_secs(20);
 /// Budget of the clean-up (menu, Friends search, pane) after the flow, whatever happened: putting
@@ -3144,6 +3301,7 @@ const FRIEND_CHAT_CLEANUP: Duration = Duration::from_secs(15);
 struct LiveFriendUi<'a> {
     ctx: &'a mut ControlCtx,
     app: CfRef,
+    pid: i32,
 }
 
 impl LiveFriendUi<'_> {
@@ -3491,6 +3649,141 @@ impl FriendChatUi for LiveFriendUi<'_> {
         // Clean-up gets its own small budget, also after the call's budget ran out.
         self.ctx.deadline = self.ctx.deadline.max(Instant::now() + FRIEND_CHAT_CLEANUP);
         self.ctx.visits = 0;
+    }
+
+    fn row_facts(&mut self, row: &CfRef) -> FriendRowFacts {
+        let cells = Self::children_with_role(row, "AXCell");
+        let mut facts = FriendRowFacts {
+            level: self.row_level(row),
+            cells: cells.len(),
+            ..FriendRowFacts::default()
+        };
+        let [cell] = cells.as_slice() else {
+            return facts;
+        };
+        facts.has_menu = ControlCtx::action_names(cell).iter().any(|a| a == "AXShowMenu");
+        for child in ControlCtx::elements(cell, "AXChildren") {
+            match ControlCtx::string(&child, "AXRole").as_str() {
+                "AXStaticText" => {
+                    let id = ControlCtx::string(&child, "AXIdentifier");
+                    // A failed read is "": a name label then counts without a name (unreadable).
+                    let value = ControlCtx::string(&child, "AXValue");
+                    if id == FRIEND_DISPLAY_NAME_ID {
+                        facts.name_labels += 1;
+                        if !value.is_empty() {
+                            facts.names.push(value);
+                        }
+                    } else if id == FRIEND_STATUS_MESSAGE_ID {
+                        facts.status_message = (!value.is_empty()).then_some(value);
+                    } else {
+                        facts.texts.push(value);
+                    }
+                }
+                "AXScrollArea" | "AXList" => facts.has_nested_list = true,
+                _ => {}
+            }
+        }
+        facts
+    }
+
+    fn list_scroll(&mut self) -> Option<f64> {
+        let outline = self.friend_outline().ok()?;
+        ControlCtx::room_scroll_bar(&outline).and_then(|bar| ControlCtx::scroll_value(&bar))
+    }
+
+    fn set_list_scroll(&mut self, value: f64) -> Result<()> {
+        let outline = self.friend_outline()?;
+        let bar = ControlCtx::room_scroll_bar(&outline)
+            .ok_or_else(|| KaxError::blocked("friend_list_scroll_unavailable"))?;
+        self.ctx.check()?;
+        let ok = ControlCtx::set_scroll_value(&bar, value);
+        self.ctx
+            .actions
+            .push(json!({"action": "AXValue(friendListScrollRestore)", "result": if ok { 0 } else { -1 }}));
+        if !ok {
+            return Err(KaxError::blocked("friend_list_scroll_failed"));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        Ok(())
+    }
+
+    fn capture_friend_avatar(&mut self, cell: &CfRef) -> Result<Map<String, Value>> {
+        let rect_of = |el: &CfRef| {
+            ControlCtx::frame(el).map(|f| CGRect {
+                origin: CGPoint { x: f.x, y: f.y },
+                size: CGSize { width: f.w, height: f.h },
+            })
+        };
+        let thumbnail = || -> Result<(CfRef, CGRect)> {
+            let buttons: Vec<CfRef> = Self::children_with_role(cell, "AXButton")
+                .into_iter()
+                .filter(|b| FRIEND_PROFILE_LABELS.contains(&ControlCtx::string(b, "AXDescription").as_str()))
+                .collect();
+            let [button] = buttons.as_slice() else {
+                return Err(KaxError::blocked("friend_avatar_not_unique"));
+            };
+            let rect = rect_of(button).ok_or_else(|| KaxError::blocked("friend_avatar_geometry_unavailable"))?;
+            // A list thumbnail is a small square (40 pt on KakaoTalk Mac 26.x).
+            if rect.size.width < 16.0
+                || rect.size.width > 120.0
+                || (rect.size.width - rect.size.height).abs() > 4.0
+            {
+                return Err(KaxError::blocked("friend_avatar_layout_unknown"));
+            }
+            Ok((button.clone(), rect))
+        };
+        let (button, rect) = thumbnail()?;
+        let outline = self.friend_outline()?;
+        let viewport = ControlCtx::attr(&outline, "AXParent")
+            .filter(|p| ControlCtx::string(p, "AXRole") == "AXScrollArea")
+            .and_then(|p| rect_of(&p))
+            .ok_or_else(|| KaxError::blocked("friend_list_geometry_unavailable"))?;
+        if !viewport.contains(&rect) {
+            return Err(KaxError::blocked("friend_avatar_not_visible"));
+        }
+        if !attachment_capture_available() {
+            return Err(KaxError::blocked("friend_avatar_requires_macos14_2"));
+        }
+        if unsafe { CGPreflightScreenCaptureAccess() } == 0 {
+            return Err(KaxError::blocked("screen_recording_permission_required"));
+        }
+        let main = self.main()?;
+        let title = Self::strict_string(&main, "AXTitle", "window_title_unavailable")?;
+        // A thumbnail may still be loading right after the search: take it once two captures a
+        // moment apart are the same picture.
+        let mut previous: Option<Vec<u8>> = None;
+        let mut stable = None;
+        for _ in 0..5 {
+            self.ctx.check()?;
+            let crop = capture_window_crop(self.pid, &title, rect, "friend_avatar")?;
+            let png = encode_cgimage_png(crop.as_ptr())?;
+            let size = unsafe { (CGImageGetWidth(crop.as_ptr()), CGImageGetHeight(crop.as_ptr())) };
+            if previous.as_ref() == Some(&png) {
+                stable = Some((png, size));
+                break;
+            }
+            previous = Some(png);
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        let Some((png, (width, height))) = stable else {
+            return Err(KaxError::blocked("friend_avatar_not_stable"));
+        };
+        // The same thumbnail element must still be in the same place.
+        let (button_now, rect_now) = thumbnail()?;
+        if !ax_equal(&button_now, &button) || rect_now != rect {
+            return Err(KaxError::blocked("friend_avatar_changed_during_capture"));
+        }
+        let mut m = Map::new();
+        m.insert("imageSource".to_string(), json!("friends_list_thumbnail_crop"));
+        m.insert("originalImage".to_string(), json!(false));
+        m.insert("width".to_string(), json!(width));
+        m.insert("height".to_string(), json!(height));
+        m.insert("pointSize".to_string(), json!([rect.size.width, rect.size.height]));
+        m.insert(
+            "imageBase64".to_string(),
+            json!(base64::engine::general_purpose::STANDARD.encode(&png)),
+        );
+        Ok(m)
     }
 
     fn raise(&mut self, window: &CfRef) -> Result<()> {
@@ -4276,15 +4569,25 @@ impl MacosAxDriver {
                     | "members"
                     | "folders"
                     | "open_friend"
+                    | "friends"
+                    | "friend_avatar"
             ) {
                 return Err(KaxError::blocked("invalid_control_request"));
             }
             let (application, pid) = Self::make_application(0.2)?;
-            if command == "open_friend" {
-                let name = args.get("friendName").and_then(|v| v.as_str()).unwrap_or("");
+            if matches!(command, "open_friend" | "friends" | "friend_avatar") {
                 ctx.deadline = ctx.started + FRIEND_CHAT_DEADLINE;
-                let mut ui = LiveFriendUi { ctx: &mut ctx, app: application };
-                return open_friend_chat_flow(&mut ui, name);
+                let mut ui = LiveFriendUi { ctx: &mut ctx, app: application, pid };
+                let name = args.get("friendName").and_then(|v| v.as_str()).unwrap_or("");
+                return match command {
+                    "open_friend" => open_friend_chat_flow(&mut ui, name),
+                    "friend_avatar" => friend_avatar_flow(&mut ui, name),
+                    _ => {
+                        let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                        let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
+                        list_friends_flow(&mut ui, query, limit)
+                    }
+                };
             }
             let title = args
                 .get("windowTitle")
@@ -4998,150 +5301,7 @@ impl MacosAxDriver {
                     return Err(KaxError::blocked("attachment_not_fully_visible"));
                 }
                 let title = ctx.string(&window, "AXTitle", false)?;
-                ensure_ns_application_shared();
-
-                // ScreenCaptureKit: SCShareableContent.getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:
-                let (tx, rx) = mpsc::channel::<Option<usize>>();
-                let content_block = RcBlock::new(move |content: *mut c_void, _err: *mut c_void| {
-                    let retained = if content.is_null() {
-                        None
-                    } else {
-                        unsafe { CFRetain(content as CFTypeRef) };
-                        Some(content as usize)
-                    };
-                    let _ = tx.send(retained);
-                });
-                unsafe {
-                    let sc_cls = cls("SCShareableContent");
-                    let f: extern "C" fn(*mut c_void, *mut c_void, u8, u8, *const c_void) =
-                        std::mem::transmute(objc_msgSend as *const ());
-                    f(
-                        sc_cls,
-                        sel("getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:"),
-                        1,
-                        0,
-                        &*content_block as *const _ as *const c_void,
-                    );
-                }
-                let content_ptr = rx
-                    .recv_timeout(Duration::from_secs(3))
-                    .map_err(|_| KaxError::blocked("attachment_capture_timeout"))?
-                    .ok_or_else(|| KaxError::blocked("attachment_capture_window_not_unique"))?;
-                let _content_guard = CfRef(content_ptr as CFTypeRef);
-
-                let (capture_win, window_rect) = unsafe {
-                    let get_wins: extern "C" fn(*mut c_void, *mut c_void) -> CFArrayRef =
-                        std::mem::transmute(objc_msgSend as *const ());
-                    let wins = get_wins(content_ptr as *mut c_void, sel("windows"));
-                    let mut cands = Vec::new();
-                    if !wins.is_null() {
-                        let cnt = CFArrayGetCount(wins);
-                        let get_app: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
-                            std::mem::transmute(objc_msgSend as *const ());
-                        let get_pid: extern "C" fn(*mut c_void, *mut c_void) -> i32 =
-                            std::mem::transmute(objc_msgSend as *const ());
-                        let get_title: extern "C" fn(*mut c_void, *mut c_void) -> CFStringRef =
-                            std::mem::transmute(objc_msgSend as *const ());
-                        for i in 0..cnt {
-                            let w = CFArrayGetValueAtIndex(wins, i) as *mut c_void;
-                            let app = get_app(w, sel("owningApplication"));
-                            if app.is_null() || get_pid(app, sel("processID")) != pid {
-                                continue;
-                            }
-                            let t = cf_to_string(get_title(w, sel("title"))).unwrap_or_default();
-                            if t == title {
-                                cands.push(w);
-                            }
-                        }
-                    }
-                    if cands.len() != 1 {
-                        return Err(KaxError::blocked("attachment_capture_window_not_unique"));
-                    }
-                    let w = cands[0];
-                    (w, sc_window_frame(w))
-                };
-
-                if !window_rect.contains(&rect) {
-                    return Err(KaxError::blocked("attachment_not_fully_visible"));
-                }
-
-                let captured_img: CGImageRef = unsafe {
-                    let alloc: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
-                        std::mem::transmute(objc_msgSend as *const ());
-                    let filter_alloc = alloc(cls("SCContentFilter"), sel("alloc"));
-                    let init_filter: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> *mut c_void =
-                        std::mem::transmute(objc_msgSend as *const ());
-                    let filter = init_filter(
-                        filter_alloc,
-                        sel("initWithDesktopIndependentWindow:"),
-                        capture_win,
-                    );
-                    let _filter_guard = CfRef(filter as CFTypeRef);
-
-                    let cfg = alloc(alloc(cls("SCStreamConfiguration"), sel("alloc")), sel("init"));
-                    let _cfg_guard = CfRef(cfg as CFTypeRef);
-                    let set_usize: extern "C" fn(*mut c_void, *mut c_void, usize) =
-                        std::mem::transmute(objc_msgSend as *const ());
-                    let set_bool: extern "C" fn(*mut c_void, *mut c_void, u8) =
-                        std::mem::transmute(objc_msgSend as *const ());
-                    set_usize(cfg, sel("setWidth:"), (window_rect.size.width * 2.0) as usize);
-                    set_usize(cfg, sel("setHeight:"), (window_rect.size.height * 2.0) as usize);
-                    set_bool(cfg, sel("setShowsCursor:"), 0);
-                    set_bool(cfg, sel("setScalesToFit:"), 1);
-                    set_bool(cfg, sel("setIgnoreShadowsSingleWindow:"), 1);
-
-                    let (tx2, rx2) = mpsc::channel::<Option<usize>>();
-                    let cap_block = RcBlock::new(move |img: CGImageRef, _err: *mut c_void| {
-                        let retained = if img.is_null() {
-                            None
-                        } else {
-                            CGImageRetain(img);
-                            Some(img as usize)
-                        };
-                        let _ = tx2.send(retained);
-                    });
-                    let sc_mgr = cls("SCScreenshotManager");
-                    let cap_fn: extern "C" fn(
-                        *mut c_void,
-                        *mut c_void,
-                        *mut c_void,
-                        *mut c_void,
-                        *const c_void,
-                    ) = std::mem::transmute(objc_msgSend as *const ());
-                    cap_fn(
-                        sc_mgr,
-                        sel("captureImageWithFilter:configuration:completionHandler:"),
-                        filter,
-                        cfg,
-                        &*cap_block as *const _ as *const c_void,
-                    );
-                    rx2.recv_timeout(Duration::from_secs(3))
-                        .map_err(|_| KaxError::blocked("attachment_window_capture_failed"))?
-                        .ok_or_else(|| KaxError::blocked("attachment_window_capture_failed"))?
-                        as CGImageRef
-                };
-                let cap_guard = CfRef(captured_img);
-
-                let cap_w = unsafe { CGImageGetWidth(cap_guard.as_ptr()) } as f64;
-                let cap_h = unsafe { CGImageGetHeight(cap_guard.as_ptr()) } as f64;
-                let scale_x = cap_w / window_rect.size.width;
-                let scale_y = cap_h / window_rect.size.height;
-                let crop_rect = CGRect {
-                    origin: CGPoint {
-                        x: (rect.min_x() - window_rect.min_x()) * scale_x,
-                        y: (rect.min_y() - window_rect.min_y()) * scale_y,
-                    },
-                    size: CGSize {
-                        width: rect.size.width * scale_x,
-                        height: rect.size.height * scale_y,
-                    },
-                }
-                .integral();
-                let crop = unsafe { CGImageCreateWithImageInRect(cap_guard.as_ptr(), crop_rect) };
-                if crop.is_null() {
-                    return Err(KaxError::blocked("attachment_crop_failed"));
-                }
-                let crop_guard = CfRef(crop);
+                let crop_guard = capture_window_crop(pid, &title, rect, "attachment")?;
 
                 let cur_frame = ctx.frame(&images[0])?;
                 let cur_row_parts = ctx

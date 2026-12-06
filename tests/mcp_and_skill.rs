@@ -148,9 +148,9 @@ fn run_session(backend: &dyn KakaoBackend, messages: &[Value], handshake: bool) 
 }
 
 #[test]
-fn server_exposes_exact_16_tools_and_annotations() {
+fn server_exposes_exact_18_tools_and_annotations() {
     let tools = tool_definitions();
-    assert_eq!(tools.len(), 16);
+    assert_eq!(tools.len(), 18);
     let expected: HashSet<&str> = [
         "kakaotalk_ax_windows",
         "kakaotalk_ax_read",
@@ -160,6 +160,8 @@ fn server_exposes_exact_16_tools_and_annotations() {
         "kakaotalk_ax_search_rooms",
         "kakaotalk_ax_open",
         "kakaotalk_ax_open_friend",
+        "kakaotalk_ax_friends",
+        "kakaotalk_ax_friend_avatar",
         "kakaotalk_ax_close",
         "kakaotalk_ax_members",
         "kakaotalk_ax_read_many",
@@ -200,7 +202,7 @@ fn server_exposes_exact_16_tools_and_annotations() {
         ])
     );
 
-    // macOS FastMCP profile exposes outputSchema and inputSchema.title on all 16 tools
+    // macOS FastMCP profile exposes outputSchema and inputSchema.title on all 18 tools
     for tool in tool_definitions_for(McpProtocolStyle::MacFastMcp) {
         let name = tool["name"].as_str().unwrap();
         assert!(
@@ -210,7 +212,8 @@ fn server_exposes_exact_16_tools_and_annotations() {
         let out = &tool["outputSchema"];
         assert_eq!(out["type"], "object", "missing outputSchema on {name}");
         assert_eq!(out["required"], json!(["result"]));
-        if name == "kakaotalk_ax_read_attachment" {
+        if matches!(name, "kakaotalk_ax_read_attachment" | "kakaotalk_ax_friend_avatar") {
+            assert_eq!(out["title"], format!("{name}Output"));
             assert_eq!(out["properties"]["result"]["type"], "array");
             assert!(out["$defs"]["TextContent"].is_object());
             assert!(out["$defs"]["ImageContent"].is_object());
@@ -247,7 +250,7 @@ fn lifecycle_schemas_annotations_and_utf8_content() {
     );
     assert_eq!(replies[0]["result"]["protocolVersion"], "2025-11-25");
     let listed = replies[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(listed.len(), 16);
+    assert_eq!(listed.len(), 18);
     let call_res = &replies[2]["result"];
     assert_eq!(call_res["isError"], false);
     if McpProtocolStyle::platform_default() == McpProtocolStyle::MacFastMcp {
@@ -750,4 +753,50 @@ fn open_friend_tool_and_cli_method_reach_the_backend() {
     // The argument is required.
     let err = dispatch_method(&backend, "open_friend_chat", &Map::new()).unwrap_err();
     assert_eq!(err.error_type(), "TypeError");
+}
+
+#[test]
+fn friends_and_friend_avatar_tools_and_cli_methods_reach_the_backend() {
+    use kakaotalk_ax::mcp::dispatch_method;
+    use serde_json::Map;
+
+    let tools = tool_definitions();
+    let friends = tools.iter().find(|t| t["name"] == "kakaotalk_ax_friends").unwrap();
+    assert!(friends["inputSchema"]["properties"]["query"].is_object());
+    assert!(friends["inputSchema"]["properties"]["limit"].is_object());
+    let avatar = tools.iter().find(|t| t["name"] == "kakaotalk_ax_friend_avatar").unwrap();
+    assert_eq!(avatar["inputSchema"]["required"], json!(["friend_name"]));
+
+    // A backend without the Friends list (Windows) says so instead of failing.
+    let backend = MockMcpBackend::new();
+    let out = dispatch_method(&backend, "friends", &Map::new()).unwrap();
+    assert_eq!(out["reason"], "friends_unsupported");
+    let mut args = Map::new();
+    args.insert("query".to_string(), json!("mj"));
+    args.insert("limit".to_string(), json!(10));
+    let out = dispatch_method(&backend, "friends", &args).unwrap();
+    assert_eq!(out["reason"], "friends_unsupported");
+    let mut args = Map::new();
+    args.insert("friend_name".to_string(), json!("* mj *"));
+    let out = dispatch_method(&backend, "friend_avatar", &args).unwrap();
+    assert_eq!(out["reason"], "friend_avatar_unsupported");
+
+    let replies = run_session(
+        &backend,
+        &[json!({
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "kakaotalk_ax_friends", "arguments": {"query": "mj"}}
+        })],
+        true,
+    );
+    let res = &replies.last().unwrap()["result"];
+    assert_eq!(res["isError"], false);
+    assert!(res["content"][0]["text"].as_str().unwrap().contains("friends_unsupported"));
+
+    // Unknown arguments and a missing name are refused.
+    let mut bad = Map::new();
+    bad.insert("scroll".to_string(), json!(true));
+    assert_eq!(dispatch_method(&backend, "friends", &bad).unwrap_err().error_type(), "TypeError");
+    assert_eq!(dispatch_method(&backend, "friend_avatar", &Map::new()).unwrap_err().error_type(), "TypeError");
 }
