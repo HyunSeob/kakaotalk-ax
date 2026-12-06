@@ -18,6 +18,7 @@ use serde_json::{json, Map, Value};
 
 use crate::ax_core::AxDriver;
 use crate::error::{KaxError, Result};
+use crate::macos_friend_chat::{open_friend_chat_flow, FriendChatUi, Pane, FRIEND_DISPLAY_NAME_ID, MAX_FRIEND_ROWS};
 use crate::macos_rows::{centered_layout, own_side_layout, row_shape, LayoutNeed, SenderContext};
 use crate::macos_ax_logic::{
     button_to_press, inspect_modal, modal_gone, window_gone, ModalInspection, SheetTree,
@@ -3131,6 +3132,383 @@ static VERIFIED_SELF_WINDOWS: OnceLock<Mutex<HashMap<String, VerifiedSelfWindow>
     OnceLock::new();
 static VERIFIED_SELF_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Whole-call deadline of `open_friend_chat`: pane switches, the search reload (up to 3 s), the
+/// menu and the new chat window (up to 4 s) do not fit the usual 8 s control budget.
+const FRIEND_CHAT_DEADLINE: Duration = Duration::from_secs(20);
+/// Budget of the clean-up (menu, Friends search, pane) after the flow, whatever happened: putting
+/// back a query whose results equal this call's goes through an empty query (up to ~10 s).
+const FRIEND_CHAT_CLEANUP: Duration = Duration::from_secs(15);
+
+/// The live app for [`open_friend_chat_flow`], built on [`ControlCtx`]'s pane, search and focus
+/// helpers (the same ones the room list and the self-chat path use).
+struct LiveFriendUi<'a> {
+    ctx: &'a mut ControlCtx,
+    app: CfRef,
+}
+
+impl LiveFriendUi<'_> {
+    fn main(&self) -> Result<CfRef> {
+        ControlCtx::main_window(&self.app)
+    }
+
+    fn children_with_role(el: &CfRef, role: &str) -> Vec<CfRef> {
+        ControlCtx::elements(el, "AXChildren")
+            .into_iter()
+            .filter(|c| ControlCtx::string(c, "AXRole") == role)
+            .collect()
+    }
+
+    /// `Ok(None)` when the element has no such attribute or no value; any other failure is an
+    /// error, so a failed read is never taken for "nothing there".
+    fn strict_attr(el: &CfRef, name: &str, unreadable: &str) -> Result<Option<CfRef>> {
+        let attr = cf_string(name);
+        let mut val: CFTypeRef = std::ptr::null();
+        let rc = unsafe { AXUIElementCopyAttributeValue(el.as_ptr(), attr.as_ptr(), &mut val) };
+        match rc {
+            K_AX_ERROR_SUCCESS => Ok(unsafe { CfRef::from_owned(val) }),
+            K_AX_ERROR_ATTRIBUTE_UNSUPPORTED | K_AX_ERROR_NO_VALUE | K_AX_ERROR_NOT_IMPLEMENTED => Ok(None),
+            _ => Err(KaxError::blocked(unreadable)),
+        }
+    }
+
+    /// The Friends list (the main window's only outline).
+    fn friend_outline(&mut self) -> Result<CfRef> {
+        let main = self.main()?;
+        let mut outlines: Vec<CfRef> = self
+            .ctx
+            .nodes(&main, false, 0)?
+            .into_iter()
+            .filter(|n| ControlCtx::string(n, "AXRole") == "AXOutline")
+            .collect();
+        if outlines.len() != 1 {
+            return Err(KaxError::blocked("friend_list_not_unique"));
+        }
+        Ok(outlines.remove(0))
+    }
+
+    fn strict_string(el: &CfRef, name: &str, unreadable: &str) -> Result<String> {
+        match Self::strict_attr(el, name, unreadable)? {
+            None => Ok(String::new()),
+            Some(v) => cf_to_string(v.as_ptr()).ok_or_else(|| KaxError::blocked(unreadable)),
+        }
+    }
+
+    /// The text fields of the main window outside its lists, with every role and child list
+    /// read successfully: "no search field" must mean the search is closed, not that a part of
+    /// the header could not be read (then the open query would be overwritten and lost).
+    fn strict_text_fields(&mut self, el: &CfRef, depth: usize, out: &mut Vec<CfRef>) -> Result<()> {
+        const UNREADABLE: &str = "search_field_state_unreadable";
+        self.ctx.visits += 1;
+        self.ctx.check()?;
+        if depth >= 20 {
+            return Err(KaxError::blocked("accessibility_tree_depth"));
+        }
+        // Every element has a role: an empty one is a failed read, not "something else".
+        let role = Self::strict_string(el, "AXRole", UNREADABLE)?;
+        if role.is_empty() {
+            return Err(KaxError::blocked(UNREADABLE));
+        }
+        match role.as_str() {
+            "AXSheet" | "AXDialog" => return Err(KaxError::blocked("modal_dialog_present")),
+            "AXPopover" if depth > 0 => return Ok(()),
+            "AXTextField" | "AXSearchField" => {
+                out.push(el.clone());
+                return Ok(());
+            }
+            "AXTable" | "AXOutline" | "AXRow" | "AXCell" => return Ok(()),
+            _ => {}
+        }
+        let children = Self::strict_attr(el, "AXChildren", UNREADABLE)?
+            .map(|v| cf_to_elements(v.as_ptr()))
+            .unwrap_or_default();
+        for child in children {
+            self.strict_text_fields(&child, depth + 1, out)?;
+        }
+        Ok(())
+    }
+}
+
+impl FriendChatUi for LiveFriendUi<'_> {
+    type El = CfRef;
+
+    fn windows(&mut self) -> Result<Vec<CfRef>> {
+        // A failed read is not "no windows": a window that appeared must never go unseen. The
+        // read fails for a moment while a window is closing, so it is tried a few times.
+        for attempt in 0..6 {
+            if let Ok(Some(list)) = Self::strict_attr(&self.app, "AXWindows", "windows_unavailable") {
+                return Ok(cf_to_elements(list.as_ptr()));
+            }
+            if attempt < 5 {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        Err(KaxError::blocked("windows_unavailable"))
+    }
+
+    fn is_main(&mut self, window: &CfRef) -> bool {
+        ControlCtx::string(window, "AXIdentifier") == "Main Window"
+    }
+
+    fn title(&mut self, window: &CfRef) -> Result<String> {
+        Self::strict_string(window, "AXTitle", "window_title_unavailable")
+    }
+
+    fn same(&self, a: &CfRef, b: &CfRef) -> bool {
+        ax_equal(a, b)
+    }
+
+    fn current_pane(&mut self) -> Option<Pane> {
+        let main = self.main().ok()?;
+        [Pane::Friends, Pane::Chats, Pane::More]
+            .into_iter()
+            .find(|p| ControlCtx::pane_matches(&main, p.labels()))
+    }
+
+    fn switch_pane(&mut self, pane: Pane) -> Result<()> {
+        let (unavailable, not_unique, not_observed) = match pane {
+            Pane::Friends => ("friends_menu_unavailable", "friends_menu_not_unique", "friends_pane_not_observed"),
+            Pane::Chats => ("chats_menu_unavailable", "chats_menu_not_unique", "chats_pane_not_observed"),
+            Pane::More => ("more_menu_unavailable", "more_menu_not_unique", "more_pane_not_observed"),
+        };
+        self.ctx
+            .ensure_pane(&self.app, pane.labels(), unavailable, not_unique, not_observed)
+            .map(|_| ())
+    }
+
+    fn search_fields(&mut self) -> Result<Vec<CfRef>> {
+        let main = self.main()?;
+        let mut out = Vec::new();
+        self.strict_text_fields(&main, 0, &mut out)?;
+        Ok(out)
+    }
+
+    fn field_value(&mut self, field: &CfRef) -> Result<String> {
+        // An empty field has no value; any other failure must not read as an empty query.
+        let attr = cf_string("AXValue");
+        let mut val: CFTypeRef = std::ptr::null();
+        let rc = unsafe { AXUIElementCopyAttributeValue(field.as_ptr(), attr.as_ptr(), &mut val) };
+        if rc == K_AX_ERROR_NO_VALUE {
+            return Ok(String::new());
+        }
+        let unavailable = || KaxError::blocked("search_value_unavailable");
+        if rc != K_AX_ERROR_SUCCESS {
+            return Err(unavailable());
+        }
+        let guard = unsafe { CfRef::from_owned(val) }.ok_or_else(unavailable)?;
+        cf_to_string(guard.as_ptr()).ok_or_else(unavailable)
+    }
+
+    fn open_search(&mut self) -> Result<(CfRef, bool)> {
+        let mut fields = self.search_fields()?;
+        if fields.len() == 1 {
+            return Ok((fields.remove(0), false));
+        }
+        if !fields.is_empty() {
+            return Err(KaxError::blocked("search_field_not_unique"));
+        }
+        let main = self.main()?;
+        let buttons: Vec<CfRef> = self
+            .ctx
+            .nodes(&main, false, 0)?
+            .into_iter()
+            .filter(|n| {
+                ControlCtx::string(n, "AXRole") == "AXButton"
+                    && matches!(ControlCtx::string(n, "AXDescription").as_str(), "검색" | "Search")
+            })
+            .collect();
+        if buttons.len() != 1 {
+            return Err(KaxError::blocked("search_button_not_unique"));
+        }
+        self.ctx.act(&buttons[0], "AXPress")?;
+        let until = Instant::now() + Duration::from_secs(1);
+        loop {
+            let mut fields = self.search_fields()?;
+            if fields.len() == 1 {
+                return Ok((fields.remove(0), true));
+            }
+            if fields.len() > 1 || Instant::now() >= until {
+                return Err(KaxError::blocked("search_field_not_unique"));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn set_search(&mut self, field: &CfRef, value: &str) -> Result<()> {
+        self.ctx.set_search_value(field, value)?;
+        if ControlCtx::action_names(field).iter().any(|a| a == "AXConfirm") {
+            self.ctx.act(field, "AXConfirm")?;
+        }
+        Ok(())
+    }
+
+    fn close_search(&mut self) -> Result<()> {
+        let main = self.main()?;
+        self.ctx.close_room_search(&main)
+    }
+
+    fn friend_rows(&mut self) -> Result<Vec<CfRef>> {
+        let outline = self.friend_outline()?;
+        // Count first: a huge list is not copied, and a failed copy is not an empty list.
+        let count = ControlCtx::reported_row_count(&outline)
+            .ok_or_else(|| KaxError::blocked("friend_rows_unavailable"))?;
+        if count > MAX_FRIEND_ROWS {
+            return Err(KaxError::blocked("friend_list_limit"));
+        }
+        let rows = ControlCtx::elements(&outline, "AXRows");
+        if rows.len() != count {
+            return Err(KaxError::blocked("friend_rows_unavailable"));
+        }
+        Ok(rows)
+    }
+
+    fn friend_row_sample(&mut self, n: usize) -> Result<(usize, Vec<CfRef>)> {
+        let unavailable = || KaxError::blocked("friend_rows_unavailable");
+        let outline = self.friend_outline()?;
+        let count = ControlCtx::reported_row_count(&outline).ok_or_else(unavailable)?;
+        let want = count.min(n);
+        if want == 0 {
+            return Ok((count, Vec::new()));
+        }
+        // Only the first rows are copied, also from a list of thousands.
+        let attr = cf_string("AXRows");
+        let mut val: CFArrayRef = std::ptr::null();
+        let rc = unsafe {
+            AXUIElementCopyAttributeValues(outline.as_ptr(), attr.as_ptr(), 0, want as CFIndex, &mut val)
+        };
+        if rc != K_AX_ERROR_SUCCESS || val.is_null() {
+            return Err(unavailable());
+        }
+        let rows = cf_to_elements(CfRef(val).as_ptr());
+        if rows.len() != want {
+            return Err(unavailable());
+        }
+        Ok((count, rows))
+    }
+
+    fn row_signature(&mut self, row: &CfRef) -> Result<String> {
+        const UNREADABLE: &str = "friend_rows_unavailable";
+        let level = Self::strict_attr(row, "AXDisclosureLevel", UNREADABLE)?
+            .and_then(|v| cf_to_i64(v.as_ptr()))
+            .ok_or_else(|| KaxError::blocked(UNREADABLE))?;
+        let mut out = format!("{level}:");
+        let children = Self::strict_attr(row, "AXChildren", UNREADABLE)?
+            .map(|v| cf_to_elements(v.as_ptr()))
+            .unwrap_or_default();
+        for cell in children {
+            let labels = Self::strict_attr(&cell, "AXChildren", UNREADABLE)?
+                .map(|v| cf_to_elements(v.as_ptr()))
+                .unwrap_or_default();
+            for label in labels {
+                if Self::strict_string(&label, "AXIdentifier", UNREADABLE)? == FRIEND_DISPLAY_NAME_ID {
+                    // A friend always has a name: an empty one is a read that did not work.
+                    let name = Self::strict_string(&label, "AXValue", UNREADABLE)?;
+                    if name.is_empty() {
+                        return Err(KaxError::blocked(UNREADABLE));
+                    }
+                    out.push_str(&name);
+                    out.push('|');
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn row_level(&mut self, row: &CfRef) -> Option<i64> {
+        ControlCtx::attr(row, "AXDisclosureLevel").and_then(|v| cf_to_i64(v.as_ptr()))
+    }
+
+    fn cells(&mut self, row: &CfRef) -> Vec<CfRef> {
+        Self::children_with_role(row, "AXCell")
+    }
+
+    fn display_names(&mut self, cell: &CfRef) -> Vec<String> {
+        Self::children_with_role(cell, "AXStaticText")
+            .into_iter()
+            .filter(|t| ControlCtx::string(t, "AXIdentifier") == FRIEND_DISPLAY_NAME_ID)
+            .map(|t| ControlCtx::string(&t, "AXValue"))
+            // A failed read is "", never a name: leaving it out marks the row unreadable.
+            .filter(|n| !n.is_empty())
+            .collect()
+    }
+
+    fn actions(&mut self, el: &CfRef) -> Vec<String> {
+        ControlCtx::action_names(el)
+    }
+
+    fn menus(&mut self, cell: &CfRef) -> Vec<CfRef> {
+        Self::children_with_role(cell, "AXMenu")
+    }
+
+    fn menu_shown(&mut self, menu: &CfRef) -> bool {
+        // A closed context menu's element stays alive (role, children and parent still read) but
+        // has no visible items. Only a read that worked and is empty counts as closed.
+        match Self::strict_attr(menu, "AXVisibleChildren", "menu_state_unreadable") {
+            Ok(Some(v)) => !cf_to_elements(v.as_ptr()).is_empty(),
+            _ => true,
+        }
+    }
+
+    fn menu_items(&mut self, menu: &CfRef) -> Vec<(CfRef, String, bool)> {
+        Self::children_with_role(menu, "AXMenuItem")
+            .into_iter()
+            .map(|item| {
+                let title = ControlCtx::string(&item, "AXTitle");
+                let enabled = ControlCtx::attr(&item, "AXEnabled").and_then(|v| cf_to_bool(v.as_ptr())) == Some(true);
+                (item, title, enabled)
+            })
+            .collect()
+    }
+
+    fn perform(&mut self, el: &CfRef, action: &str) -> Result<()> {
+        self.ctx.act(el, action)?;
+        let rc = self.ctx.actions.last().and_then(|a| a.get("result")).and_then(|v| v.as_i64());
+        if rc != Some(K_AX_ERROR_SUCCESS as i64) {
+            return Err(KaxError::blocked("ax_action_failed"));
+        }
+        Ok(())
+    }
+
+    fn focus_main(&mut self) -> Result<()> {
+        let main = self.main()?;
+        self.ctx.focus_main_for_self_menu(&self.app, &main).map(|_| ())
+    }
+
+    fn focused_window(&mut self) -> Option<CfRef> {
+        // Only the focused window: the main window is not evidence that a window took the focus.
+        ControlCtx::attr(&self.app, "AXFocusedWindow")
+    }
+
+    fn has_composer(&mut self, window: &CfRef) -> Result<bool> {
+        self.ctx.chat_window_shape(window).map(|(_, c)| c)
+    }
+
+    fn budget(&mut self) -> Result<()> {
+        self.ctx.visits += 1;
+        self.ctx.check()
+    }
+
+    fn begin_cleanup(&mut self) {
+        // Clean-up gets its own small budget, also after the call's budget ran out.
+        self.ctx.deadline = self.ctx.deadline.max(Instant::now() + FRIEND_CHAT_CLEANUP);
+        self.ctx.visits = 0;
+    }
+
+    fn raise(&mut self, window: &CfRef) -> Result<()> {
+        if ControlCtx::action_names(window).iter().any(|a| a == "AXRaise") {
+            self.ctx.act(window, "AXRaise")?;
+        }
+        Ok(())
+    }
+
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+
+    fn pause(&mut self) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn register_verified_self_window(pid: i32, title: &str, window: CfRef) -> String {
     let seq = VERIFIED_SELF_SEQ.fetch_add(1, Ordering::Relaxed);
     let token = format!("macos-self-ax:{pid}:{seq}");
@@ -3897,10 +4275,17 @@ impl MacosAxDriver {
                     | "search_rooms"
                     | "members"
                     | "folders"
+                    | "open_friend"
             ) {
                 return Err(KaxError::blocked("invalid_control_request"));
             }
             let (application, pid) = Self::make_application(0.2)?;
+            if command == "open_friend" {
+                let name = args.get("friendName").and_then(|v| v.as_str()).unwrap_or("");
+                ctx.deadline = ctx.started + FRIEND_CHAT_DEADLINE;
+                let mut ui = LiveFriendUi { ctx: &mut ctx, app: application };
+                return open_friend_chat_flow(&mut ui, name);
+            }
             let title = args
                 .get("windowTitle")
                 .and_then(|v| v.as_str())

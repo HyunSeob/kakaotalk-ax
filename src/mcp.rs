@@ -1,4 +1,4 @@
-//! Local MCP server over JSON-RPC 2.0 stdio exposing all 15 `kakaotalk_ax_*` tools.
+//! Local MCP server over JSON-RPC 2.0 stdio exposing all 16 `kakaotalk_ax_*` tools.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
@@ -201,12 +201,12 @@ fn to_windows_stdio_tool(mut tool: Value) -> Value {
     tool
 }
 
-/// Exact 15 MCP tool definitions for the current platform's `e0127d0` baseline.
+/// Exact 16 MCP tool definitions for the current platform's `e0127d0` baseline.
 pub fn tool_definitions() -> Vec<Value> {
     tool_definitions_for(McpProtocolStyle::platform_default())
 }
 
-/// Exact 15 MCP tool definitions for an explicit platform wire profile.
+/// Exact 16 MCP tool definitions for an explicit platform wire profile.
 pub fn tool_definitions_for(style: McpProtocolStyle) -> Vec<Value> {
     let tools = fastmcp_tool_definitions();
     match style {
@@ -312,7 +312,7 @@ fn fastmcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "kakaotalk_ax_open",
-            "description": "지정한 채팅방을 열고 실제 창의 원문 제목을 반환합니다. 동명 방은 중단합니다.\n대화창에 안내 시트가 떠 있으면 modal_dialog_present와 함께 modal(texts·buttons·dismissible)을 줍니다(누르지 않음, 해제는 kakaotalk_ax_close의 dismiss_modal).\n\n이미 열린 창은 다시 열지 않습니다. 목록에 없으면 앱의 방 검색을 사용합니다.\nrequire_self=True는 앱에서 본인 채팅방이 확인된 경우만 허용합니다.\nWindows에서 본인 프로필명을 모를 때는 window_title='나와의 채팅'(또는 '나')과 require_self=True로 열어 정확한 windowTitle을 확인한 뒤 그 제목으로 읽기·전송하세요.\n",
+            "description": "지정한 채팅방을 열고 실제 창의 원문 제목을 반환합니다. 동명 방은 중단합니다.\n대화창에 안내 시트가 떠 있으면 modal_dialog_present와 함께 modal(texts·buttons·dismissible)을 줍니다(누르지 않음, 해제는 kakaotalk_ax_close의 dismiss_modal).\n\n이미 열린 창은 다시 열지 않습니다. 목록에 없으면 앱의 방 검색을 사용합니다.\n방 검색에도 없으면 room_not_in_exposed_list입니다. 아직 1:1방이 없는 친구라면 kakaotalk_ax_open_friend(friend_name)로 여세요.\nrequire_self=True는 앱에서 본인 채팅방이 확인된 경우만 허용합니다.\nWindows에서 본인 프로필명을 모를 때는 window_title='나와의 채팅'(또는 '나')과 require_self=True로 열어 정확한 windowTitle을 확인한 뒤 그 제목으로 읽기·전송하세요.\n",
             "inputSchema": {
                 "type": "object",
                 "title": "kakaotalk_ax_openArguments",
@@ -323,6 +323,20 @@ fn fastmcp_tool_definitions() -> Vec<Value> {
                 "required": ["window_title"]
             },
             "outputSchema": string_output_schema("kakaotalk_ax_open"),
+            "annotations": ui
+        }),
+        json!({
+            "name": "kakaotalk_ax_open_friend",
+            "description": "친구 목록에서 이름이 정확히 같은 친구의 1:1 대화창을 엽니다(macOS). 채팅 목록에 아직 방이 없는 친구도 열 수 있습니다. 메시지는 보내지 않습니다.\n\nkakaotalk_ax_open이 room_not_in_exposed_list로 멈췄고 상대가 친구라면 이 도구로 창을 연 뒤, 반환된 windowTitle로 kakaotalk_ax_send를 호출하세요.\n친구 탭 검색창에 이름을 넣어 정확히 같은 이름의 친구가 하나일 때만 그 친구의 메뉴 '채팅하기'를 누릅니다. 없으면 friend_not_found, 동명이인이 있으면 friend_name_ambiguous, 이름을 못 읽은 행이 있으면 friend_row_unreadable, 검색 결과 갱신을 확인하지 못하면 friend_search_not_observed(잠시 뒤 다시 호출)로 멈춥니다. 누르기 직전 창 목록이 바뀌면 windows_changed_before_press, 연 창의 제목이 이름과 다르면 friend_chat_title_mismatch(openedWindowTitle), 같은 제목 창이 따로 있으면 target_room_window_ambiguous입니다.\n창을 연 직후 보내세요. kakaotalk_ax_send는 제목으로 창을 다시 찾으므로 그사이 창이 닫히면 같은 이름의 단체방이 열릴 수 있습니다.\n끝나면 친구 탭 검색창(friendSearchRestored)과 원래 탭(paneRestored)을 되돌립니다. 키 입력·마우스를 쓰지 않습니다. Windows는 open_friend_chat_unsupported입니다.\n",
+            "inputSchema": {
+                "type": "object",
+                "title": "kakaotalk_ax_open_friendArguments",
+                "properties": {
+                    "friend_name": {"title": "Friend Name", "type": "string"}
+                },
+                "required": ["friend_name"]
+            },
+            "outputSchema": string_output_schema("kakaotalk_ax_open_friend"),
             "annotations": ui
         }),
         json!({
@@ -428,7 +442,7 @@ fn fastmcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "kakaotalk_ax_send",
-            "description": "기준 본문을 읽고 한 번 전송한 뒤 새 본문과 빈 입력창을 확인합니다.\n\nWindows는 이미 열린 창의 정확한 원문 제목을 요구합니다. 작성 중인 초안이 있으면 중단합니다.\noperation_id를 요청별 한 번 생성하고 재사용하세요. uncertain/타임아웃은 재발송하지 마세요.\nobserved_in_ax는 새 텍스트 행과 빈 입력창을 관찰한 결과이며, 작성자·서버 ACK·상대방 읽음 확인이 아닙니다.\n같은 ID는 다시 보내지 않습니다. 결과 확인은 kakaotalk_ax_send_result를 사용하세요.\n",
+            "description": "기준 본문을 읽고 한 번 전송한 뒤 새 본문과 빈 입력창을 확인합니다.\n\nWindows는 이미 열린 창의 정확한 원문 제목을 요구합니다. 작성 중인 초안이 있으면 중단합니다.\n채팅 목록에 방이 없는 친구에게는 먼저 kakaotalk_ax_open_friend로 1:1 창을 연 뒤 그 windowTitle로 보내세요(macOS).\noperation_id를 요청별 한 번 생성하고 재사용하세요. uncertain/타임아웃은 재발송하지 마세요.\nobserved_in_ax는 새 텍스트 행과 빈 입력창을 관찰한 결과이며, 작성자·서버 ACK·상대방 읽음 확인이 아닙니다.\n같은 ID는 다시 보내지 않습니다. 결과 확인은 kakaotalk_ax_send_result를 사용하세요.\n",
             "inputSchema": {
                 "type": "object",
                 "title": "kakaotalk_ax_sendArguments",
@@ -624,6 +638,7 @@ impl<'a> McpServer<'a> {
             "kakaotalk_ax_folders",
             "kakaotalk_ax_search_rooms",
             "kakaotalk_ax_open",
+            "kakaotalk_ax_open_friend",
             "kakaotalk_ax_close",
             "kakaotalk_ax_members",
             "kakaotalk_ax_read_many",
@@ -708,6 +723,7 @@ pub fn dispatch_method(
         "folders" => "kakaotalk_ax_folders",
         "search_rooms" => "kakaotalk_ax_search_rooms",
         "open_room" => "kakaotalk_ax_open",
+        "open_friend_chat" => "kakaotalk_ax_open_friend",
         "close_room" => "kakaotalk_ax_close",
         "members" => "kakaotalk_ax_members",
         "read_messages" => "kakaotalk_ax_read",
@@ -949,6 +965,10 @@ fn dispatch_tool_inner(
                 req_str(args, "window_title")?,
                 opt_bool(args, "require_self", false)?,
             )
+        }
+        "kakaotalk_ax_open_friend" => {
+            check_allowed_keys(args, &["friend_name"], allow_extra)?;
+            backend.open_friend_chat(req_str(args, "friend_name")?)
         }
         "kakaotalk_ax_close" => {
             check_allowed_keys(args, &["window_title", "dismiss_modal"], allow_extra)?;
