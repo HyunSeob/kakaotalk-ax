@@ -3292,6 +3292,9 @@ const FRIEND_PROFILE_LABELS: &[&str] = &["프로필", "Profile"];
 /// Whole-call deadline of `open_friend_chat` (also `friends` and `friend_avatar`): pane switches, the search reload (up to 3 s), the
 /// menu and the new chat window (up to 4 s) do not fit the usual 8 s control budget.
 const FRIEND_CHAT_DEADLINE: Duration = Duration::from_secs(20);
+/// Whole-call deadline of `friends`: the whole list is read row by row (about 20 ms a row) and
+/// its ends read again.
+const FRIENDS_LIST_DEADLINE: Duration = Duration::from_secs(50);
 /// Budget of the clean-up (menu, Friends search, pane) after the flow, whatever happened: putting
 /// back a query whose results equal this call's goes through an empty query (up to ~10 s).
 const FRIEND_CHAT_CLEANUP: Duration = Duration::from_secs(15);
@@ -3327,6 +3330,47 @@ impl LiveFriendUi<'_> {
             K_AX_ERROR_ATTRIBUTE_UNSUPPORTED | K_AX_ERROR_NO_VALUE | K_AX_ERROR_NOT_IMPLEMENTED => Ok(None),
             _ => Err(KaxError::blocked(unreadable)),
         }
+    }
+
+    /// `AXChildren`, an error when the read fails (a missing attribute is no children).
+    fn strict_children(el: &CfRef) -> Result<Vec<CfRef>> {
+        Ok(Self::strict_attr(el, "AXChildren", "friend_rows_unavailable")?
+            .map(|v| cf_to_elements(v.as_ptr()))
+            .unwrap_or_default())
+    }
+
+    /// The element's action names, an error when they cannot be read.
+    fn strict_actions(el: &CfRef) -> Result<Vec<String>> {
+        let mut arr: CFArrayRef = std::ptr::null();
+        let rc = unsafe { AXUIElementCopyActionNames(el.as_ptr(), &mut arr) };
+        if rc != K_AX_ERROR_SUCCESS || arr.is_null() {
+            return Err(KaxError::blocked("friend_rows_unavailable"));
+        }
+        let guard = CfRef(arr);
+        Ok(cf_to_strings(guard.as_ptr()))
+    }
+
+    /// Popovers and menus shown in the main window (a profile popover, a context menu): they
+    /// could cover the thumbnail the capture crops. Web areas (the ad) are not entered.
+    fn overlays(&mut self, el: &CfRef, depth: usize, found: &mut usize) -> Result<()> {
+        self.ctx.visits += 1;
+        self.ctx.check()?;
+        if depth > 14 {
+            return Ok(());
+        }
+        let role = ControlCtx::string(el, "AXRole");
+        match role.as_str() {
+            "AXPopover" | "AXMenu" | "AXSheet" | "AXDialog" => {
+                *found += 1;
+                return Ok(());
+            }
+            "AXWebArea" => return Ok(()),
+            _ => {}
+        }
+        for child in ControlCtx::elements(el, "AXChildren") {
+            self.overlays(&child, depth + 1, found)?;
+        }
+        Ok(())
     }
 
     /// The Friends list (the main window's only outline).
@@ -3652,36 +3696,54 @@ impl FriendChatUi for LiveFriendUi<'_> {
     }
 
     fn row_facts(&mut self, row: &CfRef) -> FriendRowFacts {
-        let cells = Self::children_with_role(row, "AXCell");
-        let mut facts = FriendRowFacts {
-            level: self.row_level(row),
-            cells: cells.len(),
-            ..FriendRowFacts::default()
-        };
-        let [cell] = cells.as_slice() else {
-            return facts;
-        };
-        facts.has_menu = ControlCtx::action_names(cell).iter().any(|a| a == "AXShowMenu");
-        for child in ControlCtx::elements(cell, "AXChildren") {
-            match ControlCtx::string(&child, "AXRole").as_str() {
-                "AXStaticText" => {
-                    let id = ControlCtx::string(&child, "AXIdentifier");
-                    // A failed read is "": a name label then counts without a name (unreadable).
-                    let value = ControlCtx::string(&child, "AXValue");
-                    if id == FRIEND_DISPLAY_NAME_ID {
-                        facts.name_labels += 1;
-                        if !value.is_empty() {
-                            facts.names.push(value);
-                        }
-                    } else if id == FRIEND_STATUS_MESSAGE_ID {
-                        facts.status_message = (!value.is_empty()).then_some(value);
-                    } else {
-                        facts.texts.push(value);
-                    }
+        // Every read is checked: a failed read marks the row unreliable instead of making a
+        // friend look like a summary row (no menu) or an empty row (no labels).
+        const UNREADABLE: &str = "friend_rows_unavailable";
+        let mut facts = FriendRowFacts::default();
+        let mut read = || -> Result<()> {
+            facts.level = Some(
+                Self::strict_attr(row, "AXDisclosureLevel", UNREADABLE)?
+                    .and_then(|v| cf_to_i64(v.as_ptr()))
+                    .ok_or_else(|| KaxError::blocked(UNREADABLE))?,
+            );
+            let mut cells = Vec::new();
+            for child in Self::strict_children(row)? {
+                if Self::strict_string(&child, "AXRole", UNREADABLE)? == "AXCell" {
+                    cells.push(child);
                 }
-                "AXScrollArea" | "AXList" => facts.has_nested_list = true,
-                _ => {}
             }
+            facts.cells = cells.len();
+            let [cell] = cells.as_slice() else {
+                return Ok(());
+            };
+            facts.has_menu = Self::strict_actions(cell)?.iter().any(|a| a == "AXShowMenu");
+            for child in Self::strict_children(cell)? {
+                match Self::strict_string(&child, "AXRole", UNREADABLE)?.as_str() {
+                    "AXStaticText" => {
+                        let id = Self::strict_string(&child, "AXIdentifier", UNREADABLE)?;
+                        // A label without a value reads as "" (a name label then counts without
+                        // a name: unreadable).
+                        let value = Self::strict_string(&child, "AXValue", UNREADABLE)?;
+                        if id == FRIEND_DISPLAY_NAME_ID {
+                            facts.name_labels += 1;
+                            if !value.is_empty() {
+                                facts.names.push(value);
+                            }
+                        } else if id == FRIEND_STATUS_MESSAGE_ID {
+                            facts.status_message = (!value.is_empty()).then_some(value);
+                        } else {
+                            facts.texts.push(value);
+                        }
+                    }
+                    "AXScrollArea" | "AXList" => facts.has_nested_list = true,
+                    "" => return Err(KaxError::blocked(UNREADABLE)),
+                    _ => {}
+                }
+            }
+            Ok(())
+        };
+        if read().is_err() {
+            facts.unreliable = true;
         }
         facts
     }
@@ -3741,13 +3803,19 @@ impl FriendChatUi for LiveFriendUi<'_> {
         if !viewport.contains(&rect) {
             return Err(KaxError::blocked("friend_avatar_not_visible"));
         }
+        // Nothing may be shown over the list (a profile popover, a menu, a sheet).
+        let main = self.main()?;
+        let mut overlays = 0;
+        self.overlays(&main, 0, &mut overlays)?;
+        if overlays > 0 {
+            return Err(KaxError::blocked("friend_avatar_obscured"));
+        }
         if !attachment_capture_available() {
             return Err(KaxError::blocked("friend_avatar_requires_macos14_2"));
         }
         if unsafe { CGPreflightScreenCaptureAccess() } == 0 {
             return Err(KaxError::blocked("screen_recording_permission_required"));
         }
-        let main = self.main()?;
         let title = Self::strict_string(&main, "AXTitle", "window_title_unavailable")?;
         // A thumbnail may still be loading right after the search: take it once two captures a
         // moment apart are the same picture.
@@ -3768,10 +3836,15 @@ impl FriendChatUi for LiveFriendUi<'_> {
         let Some((png, (width, height))) = stable else {
             return Err(KaxError::blocked("friend_avatar_not_stable"));
         };
-        // The same thumbnail element must still be in the same place.
+        // The same thumbnail element must still be in the same place, still uncovered.
         let (button_now, rect_now) = thumbnail()?;
         if !ax_equal(&button_now, &button) || rect_now != rect {
             return Err(KaxError::blocked("friend_avatar_changed_during_capture"));
+        }
+        let mut overlays = 0;
+        self.overlays(&main, 0, &mut overlays)?;
+        if overlays > 0 {
+            return Err(KaxError::blocked("friend_avatar_obscured"));
         }
         let mut m = Map::new();
         m.insert("imageSource".to_string(), json!("friends_list_thumbnail_crop"));
@@ -4576,7 +4649,9 @@ impl MacosAxDriver {
             }
             let (application, pid) = Self::make_application(0.2)?;
             if matches!(command, "open_friend" | "friends" | "friend_avatar") {
-                ctx.deadline = ctx.started + FRIEND_CHAT_DEADLINE;
+                // Reading the whole list takes about 20 ms per row (1000 friends: ~20 s).
+                let deadline = if command == "friends" { FRIENDS_LIST_DEADLINE } else { FRIEND_CHAT_DEADLINE };
+                ctx.deadline = ctx.started + deadline;
                 let mut ui = LiveFriendUi { ctx: &mut ctx, app: application, pid };
                 let name = args.get("friendName").and_then(|v| v.as_str()).unwrap_or("");
                 return match command {

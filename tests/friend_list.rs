@@ -48,6 +48,17 @@ struct ListApp {
     captures: usize,
     /// The capture fails with this reason.
     capture_fails: Option<&'static str>,
+    /// The list shows the results of this query (`None`: the whole list) whatever the search
+    /// field holds: a list the app has not reloaded yet.
+    frozen: Option<Option<String>>,
+    /// Closing the search leaves its results on screen.
+    freeze_on_close: bool,
+    /// These two names swap places after this many row reads (same row count).
+    swap_after_reads: Option<(usize, &'static str, &'static str)>,
+    /// The search header shows this many more results than the rows listed.
+    header_extra: usize,
+    /// Rows (positions in the shown list) whose reads fail.
+    unreliable: Vec<usize>,
 }
 
 fn standard_entries() -> Vec<Entry> {
@@ -85,13 +96,22 @@ impl ListApp {
             reads: 0,
             captures: 0,
             capture_fails: None,
+            frozen: None,
+            freeze_on_close: false,
+            swap_after_reads: None,
+            header_extra: 0,
+            unreliable: Vec::new(),
         }
     }
 
     /// The rows the outline shows: a search shows one untitled header with the count and the
     /// matching people (case-insensitive, never the user's own profile or a favorite twice).
     fn shown(&self) -> Vec<Entry> {
-        match self.search.as_deref() {
+        let query = match &self.frozen {
+            Some(q) => q.clone(),
+            None => self.search.clone(),
+        };
+        match query.as_deref() {
             Some(q) if !q.is_empty() => {
                 let q = q.to_lowercase();
                 let mut in_friends = false;
@@ -108,7 +128,12 @@ impl ListApp {
                         _ => {}
                     }
                 }
-                let count: &'static str = Box::leak(people.len().to_string().into_boxed_str());
+                // A search without results shows its header without a count.
+                if people.is_empty() {
+                    return vec![Entry::Header("", None)];
+                }
+                let shown_count = people.len() + self.header_extra;
+                let count: &'static str = Box::leak(shown_count.to_string().into_boxed_str());
                 let mut rows = vec![Entry::Header("", Some(count))];
                 rows.extend(people);
                 rows
@@ -167,6 +192,9 @@ impl FriendChatUi for ListApp {
         Ok(())
     }
     fn close_search(&mut self) -> Result<()> {
+        if self.freeze_on_close {
+            self.frozen = Some(self.search.clone());
+        }
         if self.search.take().is_some_and(|q| !q.is_empty()) {
             self.scroll = 0.0;
         }
@@ -181,7 +209,11 @@ impl FriendChatUi for ListApp {
     }
     fn row_signature(&mut self, row: &El) -> Result<String> {
         let El::Row(i) = row else { return Err(KaxError::blocked("friend_rows_unavailable")) };
-        Ok(format!("{:?}", self.entry(*i)))
+        // Like the live driver: a name label that reads empty fails the strict signature.
+        match self.entry(*i) {
+            Some(Entry::Person(None, _)) => Err(KaxError::blocked("friend_rows_unavailable")),
+            e => Ok(format!("{e:?}")),
+        }
     }
     fn row_level(&mut self, row: &El) -> Option<i64> {
         match row {
@@ -246,7 +278,22 @@ impl FriendChatUi for ListApp {
         if self.grow_after_reads == Some(self.reads) {
             self.entries.push(Entry::Person(Some("새친구"), None));
         }
+        if let Some((after, a, b)) = self.swap_after_reads {
+            if after == self.reads {
+                for e in &mut self.entries {
+                    match e {
+                        Entry::Person(n @ Some(_), _) if *n == Some(a) => *n = Some(b),
+                        Entry::Person(n @ Some(_), _) if *n == Some(b) => *n = Some(a),
+                        _ => {}
+                    }
+                }
+            }
+        }
         let El::Row(i) = row else { return FriendRowFacts::default() };
+        if self.unreliable.contains(i) {
+            // A failed read: whatever was read before the failure, the row is unreliable.
+            return FriendRowFacts { level: Some(1), cells: 1, unreliable: true, ..FriendRowFacts::default() };
+        }
         let Some(entry) = self.entry(*i) else { return FriendRowFacts::default() };
         let mut f = FriendRowFacts { cells: 1, ..FriendRowFacts::default() };
         match entry {
@@ -345,6 +392,7 @@ fn a_search_without_results_is_an_empty_complete_listing() {
     assert_eq!(out["status"], "ok", "{out:?}");
     assert_eq!(out["total"], 0);
     assert_eq!(out["items"], json!([]));
+    assert_eq!(out["listRowCount"], 1);
     assert_eq!(out["searchResultCount"], 0);
     assert_eq!(out["complete"], true);
     assert_eq!(app.search, None);
@@ -391,12 +439,12 @@ fn an_unreadable_name_is_reported_and_never_listed_as_a_friend() {
     assert_eq!(out["complete"], false);
     assert!(!names(&out).contains(&""));
 
-    // In a search the unread row is missing from the count the header shows.
+    // A search whose results show an unreadable name cannot be seen arriving (the list is
+    // compared by its names): it stops instead of trusting what may be the previous list.
     let out = list_friends_flow(&mut app, "mj", 100).unwrap();
-    assert_eq!(names(&out), vec!["* mj *", "MJ Kim"]);
-    assert_eq!(out["searchResultCount"], 3);
-    assert_eq!(out["unreadableRows"], json!([3]));
-    assert_eq!(out["complete"], false);
+    assert_eq!(out["status"], "blocked");
+    assert_eq!(out["reason"], "friend_search_not_observed");
+    assert_eq!(app.search, None);
 }
 
 #[test]
@@ -540,4 +588,85 @@ fn the_listing_classifies_rows_it_cannot_place() {
     assert_eq!(l.other_rows.len(), 1);
     assert_eq!(l.other_rows[0]["kind"], "unknown");
     assert!(l.items.is_empty());
+}
+
+#[test]
+fn an_unreadable_name_in_the_first_rows_still_gives_the_rest_of_the_whole_list() {
+    // The strict signature used to observe a search change fails on this row; the listing of
+    // an unchanged whole list must not depend on it.
+    let mut entries = standard_entries();
+    entries.insert(12, Entry::Person(None, None));
+    let mut app = ListApp::new(entries);
+    let out = list_friends_flow(&mut app, "", 100).unwrap();
+    assert_eq!(out["status"], "ok", "{out:?}");
+    assert_eq!(out["unreadableRows"], json!([12]));
+    assert_eq!(out["total"], 6);
+    assert_eq!(out["complete"], false);
+}
+
+#[test]
+fn a_failed_row_read_is_unreadable_not_a_summary_row() {
+    let mut app = ListApp::new(standard_entries());
+    app.unreliable = vec![12];
+    let out = list_friends_flow(&mut app, "", 100).unwrap();
+    assert_eq!(out["status"], "ok");
+    assert_eq!(out["unreadableRows"], json!([12]));
+    assert!(!names(&out).contains(&"강수빈"));
+    assert_eq!(out["otherRows"].as_array().unwrap().len(), 3);
+    assert_eq!(out["complete"], false);
+}
+
+#[test]
+fn a_list_that_is_not_the_requested_search_is_never_reported() {
+    // The field holds the query but the list still shows the whole list.
+    let mut app = ListApp::new(standard_entries());
+    app.pane = Pane::Friends;
+    app.search = Some("mj".into());
+    app.frozen = Some(None);
+    let out = list_friends_flow(&mut app, "mj", 100).unwrap();
+    assert_eq!(out["status"], "blocked");
+    assert_eq!(out["reason"], "friend_search_not_observed");
+    assert_eq!(app.search.as_deref(), Some("mj"));
+
+    // The search was just closed but its results are still on screen.
+    let mut app = ListApp::new(standard_entries());
+    app.frozen = Some(Some("mj".into()));
+    let out = list_friends_flow(&mut app, "", 100).unwrap();
+    assert_eq!(out["reason"], "friend_search_not_observed");
+}
+
+#[test]
+fn rows_that_swap_places_while_the_list_is_read_are_not_reported() {
+    let mut app = ListApp::new(standard_entries());
+    // Same row count: two friends trade places after 강수빈 (row 12) was read and before MJ Kim
+    // (row 14) is, so the rows read would list 강수빈 twice and miss MJ Kim.
+    app.swap_after_reads = Some((15, "강수빈", "MJ Kim"));
+    let out = list_friends_flow(&mut app, "", 100).unwrap();
+    assert_eq!(out["status"], "blocked", "{out:?}");
+    assert_eq!(out["reason"], "friend_list_changed_during_read");
+}
+
+#[test]
+fn the_scroll_position_is_not_put_into_another_list() {
+    let mut app = ListApp::new(standard_entries());
+    app.scroll = 0.6;
+    // Closing the search leaves its results on screen: the original list never comes back.
+    app.freeze_on_close = true;
+    let out = list_friends_flow(&mut app, "mj", 100).unwrap();
+    assert_eq!(out["status"], "ok", "{out:?}");
+    assert_eq!(out["friendSearchRestored"], true);
+    assert_eq!(out["friendListScrollRestored"], false);
+    assert_eq!(app.scroll, 0.0);
+}
+
+#[test]
+fn an_avatar_is_not_captured_while_the_search_results_are_incomplete() {
+    let mut app = ListApp::new(standard_entries());
+    // The header counts a homonym whose row is not listed yet.
+    app.header_extra = 1;
+    let out = friend_avatar_flow(&mut app, "강수빈").unwrap();
+    assert_eq!(out["status"], "blocked");
+    assert_eq!(out["reason"], "friend_search_incomplete");
+    assert_eq!(app.captures, 0);
+    assert_eq!(app.search, None);
 }

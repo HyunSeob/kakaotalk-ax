@@ -250,6 +250,41 @@ fn readable_signature<U: FriendChatUi>(ui: &mut U) -> Option<Vec<String>> {
     list_signature(ui)
 }
 
+/// Rows whose facts make up [`loose_signature`] at the head of the list.
+const LOOSE_SIGNATURE_ROWS: usize = 20;
+
+/// The list's row count and the facts of its first rows, also when a name cannot be read (the
+/// row then reads as unreadable instead of failing the whole signature). `None` when the rows
+/// themselves cannot be read.
+fn loose_signature<U: FriendChatUi>(ui: &mut U) -> Option<(usize, Vec<FriendRowFacts>)> {
+    let (count, rows) = ui.friend_row_sample(LOOSE_SIGNATURE_ROWS).ok()?;
+    Some((count, rows.iter().map(|r| ui.row_facts(r)).collect()))
+}
+
+/// Waits until the list reads the same for [`LIST_SETTLE_QUIET`] (`false`: not within
+/// [`LIST_SETTLE_MAX`]). Used when the search text is already what is wanted: a query typed a
+/// moment ago may still be replacing the previous query's results.
+fn wait_list_stable<U: FriendChatUi>(ui: &mut U) -> bool {
+    let started = ui.now();
+    let mut current = loose_signature(ui);
+    let mut since = ui.now();
+    loop {
+        let now = ui.now();
+        if current.is_some() && now.duration_since(since) >= LIST_SETTLE_QUIET {
+            return true;
+        }
+        if now.duration_since(started) >= LIST_SETTLE_MAX {
+            return false;
+        }
+        ui.pause();
+        let next = loose_signature(ui);
+        if next != current {
+            current = next;
+            since = ui.now();
+        }
+    }
+}
+
 /// Replaces the search text with `query` and waits until the list shows its results. `false`
 /// when that was not seen (the text is set either way), also when the list could not be read
 /// before the change: without that comparison the previous query's results could pass for these.
@@ -374,6 +409,9 @@ pub struct FriendRowFacts {
     pub has_menu: bool,
     /// The cell holds a nested list (the "updated friends" strip).
     pub has_nested_list: bool,
+    /// A read of the row failed (its children, actions or a label): what it is cannot be told,
+    /// so it is reported unreadable instead of being taken for a summary or an empty row.
+    pub unreliable: bool,
 }
 
 fn is_count(text: &str) -> bool {
@@ -402,6 +440,9 @@ pub struct FriendListing {
     pub person_rows: usize,
     /// Reading stopped at `limit` friends.
     pub truncated: bool,
+    /// Section headers with a title (whole list) and without one (a search's results).
+    pub titled_headers: usize,
+    pub untitled_headers: usize,
     section: Option<String>,
     limit: usize,
 }
@@ -417,12 +458,24 @@ impl FriendListing {
     /// Adds one row. `false` once `limit` friends were collected and this row was another one
     /// (stop reading; [`FriendListing::truncated`] is set).
     pub fn push(&mut self, row_index: usize, facts: FriendRowFacts) -> bool {
+        if facts.unreliable {
+            if facts.level != Some(0) {
+                self.person_rows += 1;
+            }
+            self.unreadable_rows.push(row_index);
+            return true;
+        }
         match facts.level {
             Some(0) => {
                 let title = facts.texts.iter().find(|t| !t.is_empty() && !is_count(t)).cloned();
                 let count = facts.texts.iter().find(|t| is_count(t)).and_then(|t| parse_count(t));
-                if title.is_none() && self.search_count.is_none() {
-                    self.search_count = count;
+                if title.is_none() {
+                    self.untitled_headers += 1;
+                    if self.search_count.is_none() {
+                        self.search_count = count;
+                    }
+                } else {
+                    self.titled_headers += 1;
                 }
                 self.section = title.clone();
                 self.sections.push(json!({"rowIndex": row_index, "title": title, "count": count}));
@@ -476,6 +529,17 @@ impl FriendListing {
             None => self.unreadable_rows.push(row_index),
         }
         true
+    }
+
+    /// The rows are one search's complete results: a single untitled header whose count is the
+    /// number of person rows, all of them named, nothing else (no section of the whole list).
+    pub fn is_complete_search(&self) -> bool {
+        self.untitled_headers == 1
+            && self.titled_headers == 0
+            && self.other_rows.is_empty()
+            && self.unreadable_rows.is_empty()
+            && !self.truncated
+            && self.search_count == Some(self.person_rows as i64)
     }
 }
 
@@ -556,6 +620,9 @@ struct Touched<E> {
     /// The Friends list's scroll position before the search changed (a new query reloads the
     /// list from the top).
     scroll_before: Option<f64>,
+    /// The list as it read before the search changed: the scroll position is put back only once
+    /// that list shows again.
+    list_before: Option<(usize, Vec<FriendRowFacts>)>,
 }
 
 impl<E> Default for Touched<E> {
@@ -568,6 +635,7 @@ impl<E> Default for Touched<E> {
             menu_cell: None,
             menus: Vec::new(),
             scroll_before: None,
+            list_before: None,
         }
     }
 }
@@ -717,6 +785,7 @@ fn prepare_friend_search<U: FriendChatUi>(
         }
         0 => {
             touched.scroll_before = ui.list_scroll();
+            touched.list_before = loose_signature(ui);
             touched.search_before = Some((false, String::new()));
             touched.search_changed = true;
             let (f, opened) = ui.open_search()?;
@@ -741,11 +810,14 @@ fn prepare_friend_search<U: FriendChatUi>(
     if ui.field_value(&field)? != query {
         if !touched.search_changed {
             touched.scroll_before = ui.list_scroll();
+            touched.list_before = loose_signature(ui);
         }
         touched.search_changed = true;
         if !apply_search(ui, &field, query, true)? {
             return Err(KaxError::blocked("friend_search_not_observed"));
         }
+    } else if !wait_list_stable(ui) {
+        return Err(KaxError::blocked("friend_search_not_observed"));
     }
     Ok(Some(field))
 }
@@ -941,16 +1013,21 @@ fn restore_friend_ui<U: FriendChatUi>(
             // The text is back, but the list was not seen showing its results yet.
             out.push(("friendListRefreshObserved".to_string(), json!(false)));
         }
-        if let (true, true, Some(value)) = (touched.search_changed, restored, touched.scroll_before) {
-            // The restored query reloads the list from the top: scroll it back where it was.
-            let back = match ui.list_scroll() {
-                Some(now) if (now - value).abs() < 0.001 => true,
-                Some(_) => {
-                    ui.set_list_scroll(value).is_ok()
-                        && ui.list_scroll().is_some_and(|now| (now - value).abs() < 0.001)
-                }
-                None => false,
-            };
+        if let (true, Some(value)) = (touched.search_changed, touched.scroll_before) {
+            // The restored query reloads the list from the top: scroll it back where it was, but
+            // only into the same list (a position in another list would be a different place).
+            let back = restored
+                && observed
+                && touched.list_before.is_some()
+                && wait_list_back(ui, touched.list_before.as_ref())
+                && match ui.list_scroll() {
+                    Some(now) if (now - value).abs() < 0.001 => true,
+                    Some(_) => {
+                        ui.set_list_scroll(value).is_ok()
+                            && ui.list_scroll().is_some_and(|now| (now - value).abs() < 0.001)
+                    }
+                    None => false,
+                };
             out.push(("friendListScrollRestored".to_string(), json!(back)));
         }
     }
@@ -966,6 +1043,21 @@ fn restore_friend_ui<U: FriendChatUi>(
         out.push(("paneRestored".to_string(), json!(restored)));
     }
     out
+}
+
+/// Waits up to [`LIST_SETTLE_MAX`] for the list to read as `before` again.
+fn wait_list_back<U: FriendChatUi>(ui: &mut U, before: Option<&(usize, Vec<FriendRowFacts>)>) -> bool {
+    let Some(before) = before else { return false };
+    let started = ui.now();
+    loop {
+        if loose_signature(ui).as_ref() == Some(before) {
+            return true;
+        }
+        if ui.now().duration_since(started) >= LIST_SETTLE_MAX {
+            return false;
+        }
+        ui.pause();
+    }
 }
 
 /// `(search text and state restored, list seen showing the restored query)`.
@@ -1035,25 +1127,49 @@ fn list_friends_steps<U: FriendChatUi>(
     limit: usize,
 ) -> Result<Map<String, Value>> {
     enter_friends_pane(ui, touched)?;
-    prepare_friend_search(ui, touched, query)?;
+    let field = prepare_friend_search(ui, touched, query)?;
 
-    // The list must read the same before and after: a reload in between (a new query, the app
-    // refreshing) could mix two lists.
-    let before = readable_signature(ui).ok_or_else(|| KaxError::blocked("friend_rows_unavailable"))?;
     let (count, rows) = ui.friend_row_sample(MAX_LISTED_ROWS)?;
     let mut listing = FriendListing::new(limit);
+    let mut seen = Vec::new();
     for (i, row) in rows.iter().enumerate() {
         ui.budget()?;
         let facts = ui.row_facts(row);
+        seen.push(facts.clone());
         if !listing.push(i, facts) {
+            seen.pop();
             break;
         }
     }
     if listing.person_rows > 0 && listing.items.is_empty() {
         return Err(KaxError::blocked("friend_list_layout_unknown"));
     }
-    if list_signature(ui).as_ref() != Some(&before) {
+    // The list must be the one asked for: a search shows one untitled header (none with no
+    // results), the whole list only titled sections. Anything else is another list still on
+    // screen (the previous query's results, or the whole list before a query applied).
+    let shows_search = listing.titled_headers == 0 && listing.untitled_headers <= 1
+        && (listing.untitled_headers == 1 || rows.is_empty());
+    let right_list = if query.is_empty() { listing.untitled_headers == 0 } else { shows_search };
+    if !right_list {
+        return Err(KaxError::blocked("friend_search_not_observed"));
+    }
+    // And it must still be that list: same query, same rows (count, row elements, and the facts
+    // of the first and last rows read).
+    let query_now = match &field {
+        Some(f) => ui.field_value(f).ok(),
+        None => ui.search_fields()?.is_empty().then(String::new),
+    };
+    if query_now.as_deref() != Some(query) || !same_rows(ui, count, &rows, &seen)? {
         return Err(KaxError::blocked("friend_list_changed_during_read"));
+    }
+    if !query.is_empty()
+        && listing.search_count.is_none()
+        && listing.person_rows == 0
+        && listing.other_rows.is_empty()
+    {
+        // A search without results shows its header without a count (KakaoTalk Mac 26.x), or
+        // no rows at all.
+        listing.search_count = Some(0);
     }
 
     let truncated = listing.truncated || count > rows.len();
@@ -1076,6 +1192,46 @@ fn list_friends_steps<U: FriendChatUi>(
     m.insert("complete".to_string(), json!(complete));
     m.insert("items".to_string(), Value::Array(listing.items));
     Ok(m)
+}
+
+/// Rows at each end of a listing whose facts are read again after the listing.
+const RECHECK_ROWS: usize = 20;
+
+/// The list still has `count` rows, the same row elements at the same places, and its first and
+/// last [`RECHECK_ROWS`] rows read (`seen`) read the same again.
+fn same_rows<U: FriendChatUi>(
+    ui: &mut U,
+    count: usize,
+    rows: &[U::El],
+    seen: &[FriendRowFacts],
+) -> Result<bool> {
+    let (count_now, rows_now) = ui.friend_row_sample(rows.len())?;
+    if count_now != count
+        || rows_now.len() != rows.len()
+        || rows.iter().zip(&rows_now).any(|(a, b)| !ui.same(a, b))
+    {
+        return Ok(false);
+    }
+    let n = seen.len();
+    for i in (0..n.min(RECHECK_ROWS)).chain(n.saturating_sub(RECHECK_ROWS).max(RECHECK_ROWS)..n) {
+        ui.budget()?;
+        if ui.row_facts(&rows_now[i]) != seen[i] {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The search for the friend's name shows its complete results (see
+/// [`FriendListing::is_complete_search`]).
+fn search_results_complete<U: FriendChatUi>(ui: &mut U, rows: &[U::El]) -> Result<bool> {
+    let mut listing = FriendListing::new(MAX_FRIEND_ROWS);
+    for (i, row) in rows.iter().enumerate() {
+        ui.budget()?;
+        let facts = ui.row_facts(row);
+        listing.push(i, facts);
+    }
+    Ok(listing.is_complete_search())
 }
 
 /// The profile thumbnail of the friend named exactly `name`, as the Friends list shows it (macOS
@@ -1104,6 +1260,11 @@ fn friend_avatar_steps<U: FriendChatUi>(
     if rows.len() > MAX_FRIEND_ROWS {
         return Err(KaxError::blocked("friend_list_limit"));
     }
+    // All results must be there (the header's count of people, every one named): a homonym
+    // still loading must not leave one friend looking unique.
+    if !search_results_complete(ui, &rows)? {
+        return Err(KaxError::blocked("friend_search_incomplete"));
+    }
     let cell = match select_friend_cell(ui, &rows, name) {
         Err(KaxError::Blocked(reason)) if reason == "friend_not_found" => {
             return Ok(not_found_with_candidates(ui, &rows));
@@ -1111,8 +1272,13 @@ fn friend_avatar_steps<U: FriendChatUi>(
         other => other?,
     };
     let mut m = ui.capture_friend_avatar(&cell)?;
-    // The picture must be the one of the row chosen: same query, same unique friend, same cell.
+    // The picture must be the one of the row chosen: same query, same unique friend, same cell,
+    // and still the complete results.
     still_the_same_friend(ui, &field, &cell, name)?;
+    let rows_now = ui.friend_rows()?;
+    if !search_results_complete(ui, &rows_now)? {
+        return Err(KaxError::blocked("friend_list_changed"));
+    }
     m.insert("status".to_string(), json!("ok"));
     Ok(m)
 }
