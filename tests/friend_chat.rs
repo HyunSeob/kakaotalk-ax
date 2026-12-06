@@ -95,6 +95,10 @@ struct FakeApp {
     /// longer be read, while the menu stays open).
     menu_reads: Option<usize>,
     menu_reads_left: usize,
+    /// The window list cannot be read once a context menu is shown.
+    windows_fail_with_menu: bool,
+    /// Closing the search (during the restore) opens a group room titled like the friend.
+    room_on_close_search: bool,
 }
 
 impl FakeApp {
@@ -142,6 +146,8 @@ impl FakeApp {
             list_read_failures: 0,
             menu_reads: None,
             menu_reads_left: usize::MAX,
+            windows_fail_with_menu: false,
+            room_on_close_search: false,
         }
     }
 
@@ -189,6 +195,9 @@ impl FriendChatUi for FakeApp {
     type El = El;
 
     fn windows(&mut self) -> Result<Vec<El>> {
+        if self.windows_fail_with_menu && self.open_menu.is_some() {
+            return Err(KaxError::blocked("windows_unavailable"));
+        }
         Ok((0..self.windows.len()).map(El::Window).collect())
     }
     fn is_main(&mut self, window: &El) -> bool {
@@ -257,6 +266,13 @@ impl FriendChatUi for FakeApp {
     }
     fn close_search(&mut self) -> Result<()> {
         self.search = None;
+        if self.room_on_close_search {
+            self.room_on_close_search = false;
+            if let Some(w) = self.windows.iter().find(|w| w.friend.is_some()) {
+                let title = w.title.clone();
+                self.add_window(&title, None);
+            }
+        }
         if self.swap_window_on_close_search {
             self.swap_window_on_close_search = false;
             if let Some(pos) = self.windows.iter().position(|w| w.friend.is_some()) {
@@ -277,7 +293,30 @@ impl FriendChatUi for FakeApp {
         }
         let mut rows = vec![El::HeaderRow];
         rows.extend((0..self.shown().len()).map(El::Row));
+        if rows.len() > kakaotalk_ax::macos_friend_chat::MAX_FRIEND_ROWS {
+            return Err(KaxError::blocked("friend_list_limit"));
+        }
         Ok(rows)
+    }
+    fn friend_row_sample(&mut self, n: usize) -> Result<(usize, Vec<El>)> {
+        if self.list_read_failures > 0 {
+            self.list_read_failures -= 1;
+            return Err(KaxError::blocked("friend_rows_unavailable"));
+        }
+        let count = self.shown().len() + 1;
+        let mut rows = vec![El::HeaderRow];
+        rows.extend((0..self.shown().len()).map(El::Row));
+        rows.truncate(n);
+        Ok((count, rows))
+    }
+    fn row_signature(&mut self, row: &El) -> Result<String> {
+        match row {
+            El::HeaderRow => Ok("0:".into()),
+            // A label without a value reads fine as an empty name.
+            El::Row(i) if self.unreadable_rows.contains(i) => Ok("1:".into()),
+            El::Row(i) => Ok(format!("1:{}", self.shown()[*i])),
+            _ => Err(KaxError::blocked("friend_rows_unavailable")),
+        }
     }
     fn row_level(&mut self, row: &El) -> Option<i64> {
         match row {
@@ -830,8 +869,43 @@ fn a_previous_query_with_the_same_results_still_finds_the_friend() {
     assert_eq!(out["status"], "ok", "{out:?}");
     assert_eq!(app.search.as_deref(), Some("이동"));
     assert_eq!(out["friendSearchRestored"], true);
+    // Putting "이동" back does not go through an empty query: the list never changes, so that
+    // is reported as not observed (the text itself is back).
+    assert_eq!(out["friendListRefreshObserved"], false);
     // And right away again.
     let out = run(&mut app, "이동학");
     assert_eq!(out["status"], "ok", "{out:?}");
     assert_eq!(out["alreadyOpen"], true);
+}
+
+// --- Regression tests for the third review ------------------------------------------------
+
+#[test]
+fn an_unreadable_window_list_right_before_the_press_blocks_it() {
+    let mut app = FakeApp::new(&["이동학"]);
+    app.windows_fail_with_menu = true;
+    let out = run(&mut app, "이동학");
+    assert_eq!(out["status"], "blocked", "{out:?}");
+    assert_eq!(out["reason"], "windows_unavailable");
+    assert!(app.pressed.is_empty());
+}
+
+#[test]
+fn a_same_named_room_opening_after_the_restore_is_not_reported_as_success() {
+    let mut app = FakeApp::new(&["이동학"]);
+    app.room_on_close_search = true;
+    let out = run(&mut app, "이동학");
+    assert_eq!(out["status"], "blocked", "{out:?}");
+    assert_eq!(out["reason"], "opened_window_changed");
+}
+
+#[test]
+fn a_huge_unfiltered_list_still_lets_the_search_be_observed() {
+    let mut names: Vec<String> = (0..1100).map(|i| format!("친구{i}")).collect();
+    names.push("이동학".into());
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut app = FakeApp::new(&refs);
+    let out = run(&mut app, "이동학");
+    assert_eq!(out["status"], "ok", "{out:?}");
+    assert_eq!(app.search, None);
 }

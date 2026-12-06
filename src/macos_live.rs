@@ -3171,6 +3171,21 @@ impl LiveFriendUi<'_> {
         }
     }
 
+    /// The Friends list (the main window's only outline).
+    fn friend_outline(&mut self) -> Result<CfRef> {
+        let main = self.main()?;
+        let mut outlines: Vec<CfRef> = self
+            .ctx
+            .nodes(&main, false, 0)?
+            .into_iter()
+            .filter(|n| ControlCtx::string(n, "AXRole") == "AXOutline")
+            .collect();
+        if outlines.len() != 1 {
+            return Err(KaxError::blocked("friend_list_not_unique"));
+        }
+        Ok(outlines.remove(0))
+    }
+
     fn strict_string(el: &CfRef, name: &str, unreadable: &str) -> Result<String> {
         match Self::strict_attr(el, name, unreadable)? {
             None => Ok(String::new()),
@@ -3188,7 +3203,11 @@ impl LiveFriendUi<'_> {
         if depth >= 20 {
             return Err(KaxError::blocked("accessibility_tree_depth"));
         }
+        // Every element has a role: an empty one is a failed read, not "something else".
         let role = Self::strict_string(el, "AXRole", UNREADABLE)?;
+        if role.is_empty() {
+            return Err(KaxError::blocked(UNREADABLE));
+        }
         match role.as_str() {
             "AXSheet" | "AXDialog" => return Err(KaxError::blocked("modal_dialog_present")),
             "AXPopover" if depth > 0 => return Ok(()),
@@ -3213,7 +3232,17 @@ impl FriendChatUi for LiveFriendUi<'_> {
     type El = CfRef;
 
     fn windows(&mut self) -> Result<Vec<CfRef>> {
-        Ok(ControlCtx::elements(&self.app, "AXWindows"))
+        // A failed read is not "no windows": a window that appeared must never go unseen. The
+        // read fails for a moment while a window is closing, so it is tried a few times.
+        for attempt in 0..6 {
+            if let Ok(Some(list)) = Self::strict_attr(&self.app, "AXWindows", "windows_unavailable") {
+                return Ok(cf_to_elements(list.as_ptr()));
+            }
+            if attempt < 5 {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        Err(KaxError::blocked("windows_unavailable"))
     }
 
     fn is_main(&mut self, window: &CfRef) -> bool {
@@ -3288,27 +3317,65 @@ impl FriendChatUi for LiveFriendUi<'_> {
     }
 
     fn friend_rows(&mut self) -> Result<Vec<CfRef>> {
-        let main = self.main()?;
-        let outlines: Vec<CfRef> = self
-            .ctx
-            .nodes(&main, false, 0)?
-            .into_iter()
-            .filter(|n| ControlCtx::string(n, "AXRole") == "AXOutline")
-            .collect();
-        if outlines.len() != 1 {
-            return Err(KaxError::blocked("friend_list_not_unique"));
-        }
+        let outline = self.friend_outline()?;
         // Count first: a huge list is not copied, and a failed copy is not an empty list.
-        let count = ControlCtx::reported_row_count(&outlines[0])
+        let count = ControlCtx::reported_row_count(&outline)
             .ok_or_else(|| KaxError::blocked("friend_rows_unavailable"))?;
         if count > MAX_FRIEND_ROWS {
             return Err(KaxError::blocked("friend_list_limit"));
         }
-        let rows = ControlCtx::elements(&outlines[0], "AXRows");
+        let rows = ControlCtx::elements(&outline, "AXRows");
         if rows.len() != count {
             return Err(KaxError::blocked("friend_rows_unavailable"));
         }
         Ok(rows)
+    }
+
+    fn friend_row_sample(&mut self, n: usize) -> Result<(usize, Vec<CfRef>)> {
+        let unavailable = || KaxError::blocked("friend_rows_unavailable");
+        let outline = self.friend_outline()?;
+        let count = ControlCtx::reported_row_count(&outline).ok_or_else(unavailable)?;
+        let want = count.min(n);
+        if want == 0 {
+            return Ok((count, Vec::new()));
+        }
+        // Only the first rows are copied, also from a list of thousands.
+        let attr = cf_string("AXRows");
+        let mut val: CFArrayRef = std::ptr::null();
+        let rc = unsafe {
+            AXUIElementCopyAttributeValues(outline.as_ptr(), attr.as_ptr(), 0, want as CFIndex, &mut val)
+        };
+        if rc != K_AX_ERROR_SUCCESS || val.is_null() {
+            return Err(unavailable());
+        }
+        let rows = cf_to_elements(CfRef(val).as_ptr());
+        if rows.len() != want {
+            return Err(unavailable());
+        }
+        Ok((count, rows))
+    }
+
+    fn row_signature(&mut self, row: &CfRef) -> Result<String> {
+        const UNREADABLE: &str = "friend_rows_unavailable";
+        let level = Self::strict_attr(row, "AXDisclosureLevel", UNREADABLE)?
+            .and_then(|v| cf_to_i64(v.as_ptr()))
+            .ok_or_else(|| KaxError::blocked(UNREADABLE))?;
+        let mut out = format!("{level}:");
+        let children = Self::strict_attr(row, "AXChildren", UNREADABLE)?
+            .map(|v| cf_to_elements(v.as_ptr()))
+            .unwrap_or_default();
+        for cell in children {
+            let labels = Self::strict_attr(&cell, "AXChildren", UNREADABLE)?
+                .map(|v| cf_to_elements(v.as_ptr()))
+                .unwrap_or_default();
+            for label in labels {
+                if Self::strict_string(&label, "AXIdentifier", UNREADABLE)? == FRIEND_DISPLAY_NAME_ID {
+                    out.push_str(&Self::strict_string(&label, "AXValue", UNREADABLE)?);
+                    out.push('|');
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn row_level(&mut self, row: &CfRef) -> Option<i64> {
@@ -3339,11 +3406,10 @@ impl FriendChatUi for LiveFriendUi<'_> {
 
     fn menu_shown(&mut self, menu: &CfRef) -> bool {
         // A closed context menu's element stays alive (role, children and parent still read) but
-        // has no visible items; an unreadable state counts as shown, so it is never reported closed.
+        // has no visible items. Only a read that worked and is empty counts as closed.
         match Self::strict_attr(menu, "AXVisibleChildren", "menu_state_unreadable") {
             Ok(Some(v)) => !cf_to_elements(v.as_ptr()).is_empty(),
-            Ok(None) => false,
-            Err(_) => true,
+            _ => true,
         }
     }
 
