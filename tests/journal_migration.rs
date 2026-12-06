@@ -1,6 +1,6 @@
 //! Tests for one-way migration of Python v1 send journals into Rust v2 journals.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 
 use serde_json::{json, Map, Value};
 
@@ -71,6 +71,17 @@ impl AxDriver for MigrationFixtureDriver {
     }
 }
 
+// Spawning copies this process's open descriptors into the child until it execs, including a
+// send journal's `.lock` another test thread holds at that moment. flock locks belong to the open
+// file, so that test's next lock right after releasing would fail with "in progress" while the copy
+// lives. Tests that take journal locks in this process hold the gate shared; the test that spawns
+// `kax` holds it exclusively, so no lock file is open while it spawns.
+static SPAWN_GATE: RwLock<()> = RwLock::new(());
+
+fn journal_locks_allowed() -> RwLockReadGuard<'static, ()> {
+    SPAWN_GATE.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Simulate a Python v1 journal written by `kakaotalk_ax.py` before termination.
 fn write_python_v1_record(
     dir: &std::path::Path,
@@ -112,6 +123,7 @@ fn fingerprint_matches_python_json_dumps_format() {
 
 #[test]
 fn python_dispatching_journal_migrates_and_confirms_without_resending() {
+    let _gate = journal_locks_allowed();
     let dir = tempfile::tempdir().unwrap();
     let legacy = dir.path().join("legacy");
     let target = dir.path().join("rust-ops");
@@ -166,6 +178,7 @@ fn python_dispatching_journal_migrates_and_confirms_without_resending() {
 
 #[test]
 fn python_unknown_journal_migrates_and_send_result_observes_late_delivery() {
+    let _gate = journal_locks_allowed();
     let dir = tempfile::tempdir().unwrap();
     let legacy = dir.path().join("legacy");
     let target = dir.path().join("rust-ops");
@@ -202,6 +215,7 @@ fn python_unknown_journal_migrates_and_send_result_observes_late_delivery() {
 
 #[test]
 fn in_place_windows_style_migration_upgrades_once_and_is_idempotent() {
+    let _gate = journal_locks_allowed();
     let dir = tempfile::tempdir().unwrap();
     let shared = dir.path().join("ax-send-operations");
 
@@ -228,6 +242,7 @@ fn in_place_windows_style_migration_upgrades_once_and_is_idempotent() {
 
 #[test]
 fn malformed_legacy_record_blocks_marker_and_resend_until_recovered_and_proven_migrated() {
+    let _gate = journal_locks_allowed();
     let dir = tempfile::tempdir().unwrap();
     let legacy = dir.path().join("legacy");
     let target = dir.path().join("rust-ops");
@@ -294,6 +309,7 @@ fn malformed_legacy_record_blocks_marker_and_resend_until_recovered_and_proven_m
 
 #[test]
 fn an_old_completion_marker_rechecks_skipped_records_on_first_use() {
+    let _gate = SPAWN_GATE.write().unwrap_or_else(|poisoned| poisoned.into_inner());
     let home = tempfile::tempdir().unwrap();
     let base = if cfg!(windows) { home.path().to_owned() } else { home.path().join(".config") };
     let target = base.join("kakaotalk-ax/ax-send-operations");
