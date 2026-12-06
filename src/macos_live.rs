@@ -3135,6 +3135,8 @@ static VERIFIED_SELF_SEQ: AtomicU64 = AtomicU64::new(1);
 /// Whole-call deadline of `open_friend_chat`: pane switches, the search reload (up to 3 s), the
 /// menu and the new chat window (up to 4 s) do not fit the usual 8 s control budget.
 const FRIEND_CHAT_DEADLINE: Duration = Duration::from_secs(20);
+/// Budget of the clean-up (menu, Friends search, pane) after the flow, whatever happened.
+const FRIEND_CHAT_CLEANUP: Duration = Duration::from_secs(6);
 
 /// The live app for [`open_friend_chat_flow`], built on [`ControlCtx`]'s pane, search and focus
 /// helpers (the same ones the room list and the self-chat path use).
@@ -3198,8 +3200,20 @@ impl FriendChatUi for LiveFriendUi<'_> {
         self.ctx.room_search_fields(&main)
     }
 
-    fn field_value(&mut self, field: &CfRef) -> String {
-        ControlCtx::string(field, "AXValue")
+    fn field_value(&mut self, field: &CfRef) -> Result<String> {
+        // An empty field has no value; any other failure must not read as an empty query.
+        let attr = cf_string("AXValue");
+        let mut val: CFTypeRef = std::ptr::null();
+        let rc = unsafe { AXUIElementCopyAttributeValue(field.as_ptr(), attr.as_ptr(), &mut val) };
+        if rc == K_AX_ERROR_NO_VALUE {
+            return Ok(String::new());
+        }
+        let unavailable = || KaxError::blocked("search_value_unavailable");
+        if rc != K_AX_ERROR_SUCCESS {
+            return Err(unavailable());
+        }
+        let guard = unsafe { CfRef::from_owned(val) }.ok_or_else(unavailable)?;
+        cf_to_string(guard.as_ptr()).ok_or_else(unavailable)
     }
 
     fn open_search(&mut self) -> Result<CfRef> {
@@ -3231,11 +3245,17 @@ impl FriendChatUi for LiveFriendUi<'_> {
         if outlines.len() != 1 {
             return Err(KaxError::blocked("friend_list_not_unique"));
         }
-        // Count first: a huge list is not copied.
-        if ControlCtx::reported_row_count(&outlines[0]).is_some_and(|n| n > MAX_FRIEND_ROWS) {
+        // Count first: a huge list is not copied, and a failed copy is not an empty list.
+        let count = ControlCtx::reported_row_count(&outlines[0])
+            .ok_or_else(|| KaxError::blocked("friend_rows_unavailable"))?;
+        if count > MAX_FRIEND_ROWS {
             return Err(KaxError::blocked("friend_list_limit"));
         }
-        Ok(ControlCtx::elements(&outlines[0], "AXRows"))
+        let rows = ControlCtx::elements(&outlines[0], "AXRows");
+        if rows.len() != count {
+            return Err(KaxError::blocked("friend_rows_unavailable"));
+        }
+        Ok(rows)
     }
 
     fn row_level(&mut self, row: &CfRef) -> Option<i64> {
@@ -3251,6 +3271,8 @@ impl FriendChatUi for LiveFriendUi<'_> {
             .into_iter()
             .filter(|t| ControlCtx::string(t, "AXIdentifier") == FRIEND_DISPLAY_NAME_ID)
             .map(|t| ControlCtx::string(&t, "AXValue"))
+            // A failed read is "", never a name: leaving it out marks the row unreadable.
+            .filter(|n| !n.is_empty())
             .collect()
     }
 
@@ -3274,7 +3296,12 @@ impl FriendChatUi for LiveFriendUi<'_> {
     }
 
     fn perform(&mut self, el: &CfRef, action: &str) -> Result<()> {
-        self.ctx.act(el, action)
+        self.ctx.act(el, action)?;
+        let rc = self.ctx.actions.last().and_then(|a| a.get("result")).and_then(|v| v.as_i64());
+        if rc != Some(K_AX_ERROR_SUCCESS as i64) {
+            return Err(KaxError::blocked("ax_action_failed"));
+        }
+        Ok(())
     }
 
     fn focus_main(&mut self) -> Result<()> {
@@ -3288,6 +3315,17 @@ impl FriendChatUi for LiveFriendUi<'_> {
 
     fn has_composer(&mut self, window: &CfRef) -> Result<bool> {
         self.ctx.chat_window_shape(window).map(|(_, c)| c)
+    }
+
+    fn budget(&mut self) -> Result<()> {
+        self.ctx.visits += 1;
+        self.ctx.check()
+    }
+
+    fn begin_cleanup(&mut self) {
+        // Clean-up gets its own small budget, also after the call's budget ran out.
+        self.ctx.deadline = self.ctx.deadline.max(Instant::now() + FRIEND_CHAT_CLEANUP);
+        self.ctx.visits = 0;
     }
 
     fn raise(&mut self, window: &CfRef) -> Result<()> {
