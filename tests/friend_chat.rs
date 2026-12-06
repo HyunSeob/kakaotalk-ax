@@ -899,9 +899,9 @@ fn a_previous_query_with_the_same_results_still_finds_the_friend() {
     assert_eq!(out["status"], "ok", "{out:?}");
     assert_eq!(app.search.as_deref(), Some("이동"));
     assert_eq!(out["friendSearchRestored"], true);
-    // Putting "이동" back does not go through an empty query: the list never changes, so that
-    // is reported as not observed (the text itself is back).
-    assert_eq!(out["friendListRefreshObserved"], false);
+    // Putting "이동" back goes through an empty query too (the list would not change otherwise),
+    // so its results are seen arriving.
+    assert!(out.get("friendListRefreshObserved").is_none(), "{out:?}");
     // And right away again.
     let out = run(&mut app, "이동학");
     assert_eq!(out["status"], "ok", "{out:?}");

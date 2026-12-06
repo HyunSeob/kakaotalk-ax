@@ -43,6 +43,18 @@ pub trait KakaoBackend: Send + Sync {
         let _ = friend_name;
         Ok(json!({"status": "blocked", "reason": "open_friend_chat_unsupported", "databaseCalls": 0}))
     }
+    /// Friends list rows (macOS): the app's friend search results for `query`, or the whole list
+    /// with its sections when `query` is empty. Read only; the Friends UI is put back.
+    fn friends(&self, query: &str, limit: i64) -> Result<Value> {
+        let _ = (query, limit);
+        Ok(json!({"status": "blocked", "reason": "friends_unsupported", "databaseCalls": 0}))
+    }
+    /// The profile thumbnail of the friend named exactly `friend_name` as the Friends list shows
+    /// it (macOS), saved as a PNG (`imagePath`). Read only; the Friends UI is put back.
+    fn friend_avatar(&self, friend_name: &str, output_path: Option<&str>) -> Result<Value> {
+        let _ = (friend_name, output_path);
+        Ok(json!({"status": "blocked", "reason": "friend_avatar_unsupported", "databaseCalls": 0}))
+    }
     fn close_room(&self, window_title: &str) -> Result<Value>;
     /// [`KakaoBackend::close_room`] that first presses the window's one sheet button labelled
     /// exactly `dismiss_modal` (macOS; only a sheet `modal.dismissible` describes).
@@ -1453,6 +1465,42 @@ impl<D: AxDriver + 'static> KakaoBackend for AxEngine<D> {
         let mut args = Map::new();
         args.insert("friendName".to_string(), json!(friend_name));
         self.control_locked("open_friend", args)
+    }
+
+    fn friends(&self, query: &str, limit: i64) -> Result<Value> {
+        validate_query_text(query, true)?;
+        if query.contains(['\n', '\r']) {
+            return Err(KaxError::validation("query must be one line"));
+        }
+        validate_integer(limit, "limit", 1, crate::macos_friend_chat::MAX_FRIEND_LIST_LIMIT as i64)?;
+        let mut args = Map::new();
+        args.insert("query".to_string(), json!(query));
+        args.insert("limit".to_string(), json!(limit));
+        self.control_locked("friends", args)
+    }
+
+    fn friend_avatar(&self, friend_name: &str, output_path: Option<&str>) -> Result<Value> {
+        validate_friend_name(friend_name)?;
+        validate_output_path(output_path)?;
+        let mut args = Map::new();
+        args.insert("friendName".to_string(), json!(friend_name));
+        let mut value = self.control_locked("friend_avatar", args)?;
+        let obj = value
+            .as_object_mut()
+            .ok_or_else(|| KaxError::runtime("RuntimeError", "Invalid friend avatar result"))?;
+        let encoded = obj.remove("imageBase64");
+        if obj.get("status").and_then(|v| v.as_str()) == Some("ok") {
+            let b64 = encoded
+                .as_ref()
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| KaxError::runtime("RuntimeError", "Friend avatar reader returned no image"))?;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .map_err(|e| KaxError::runtime("RuntimeError", e.to_string()))?;
+            let final_path = write_private_png(&bytes, output_path)?;
+            obj.insert("imagePath".to_string(), Value::String(final_path.display().to_string()));
+        }
+        Ok(value)
     }
 
     fn close_room(&self, window_title: &str) -> Result<Value> {

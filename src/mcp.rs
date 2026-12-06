@@ -1,4 +1,4 @@
-//! Local MCP server over JSON-RPC 2.0 stdio exposing all 16 `kakaotalk_ax_*` tools.
+//! Local MCP server over JSON-RPC 2.0 stdio exposing all 18 `kakaotalk_ax_*` tools.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
@@ -11,6 +11,10 @@ use crate::error::KaxError;
 use crate::macos_ax_logic::{DEFAULT_MEMBER_LIMIT, DEFAULT_ROOM_SCROLL_LIMIT};
 
 pub const MCP_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+/// Tools whose result carries a PNG (`imagePath`) also sent as MCP image content.
+const IMAGE_TOOLS: &[&str] = &["kakaotalk_ax_read_attachment", "kakaotalk_ax_friend_avatar"];
+/// Default `limit` of `kakaotalk_ax_friends`.
+pub const DEFAULT_FRIEND_LIMIT: i64 = 100;
 pub const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 pub const SERVER_NAME: &str = "kakaotalk-ax";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -52,6 +56,11 @@ fn string_output_schema(tool_name: &str) -> Value {
 }
 
 fn attachment_output_schema() -> Value {
+    image_output_schema("kakaotalk_ax_read_attachment")
+}
+
+/// Output schema of a tool that returns its text result and a PNG image content.
+fn image_output_schema(tool_name: &str) -> Value {
     json!({
         "$defs": {
             "Annotations": {
@@ -150,7 +159,7 @@ fn attachment_output_schema() -> Value {
             }
         },
         "required": ["result"],
-        "title": "kakaotalk_ax_read_attachmentOutput",
+        "title": format!("{tool_name}Output"),
         "type": "object"
     })
 }
@@ -201,12 +210,12 @@ fn to_windows_stdio_tool(mut tool: Value) -> Value {
     tool
 }
 
-/// Exact 16 MCP tool definitions for the current platform's `e0127d0` baseline.
+/// Exact 18 MCP tool definitions for the current platform's `e0127d0` baseline.
 pub fn tool_definitions() -> Vec<Value> {
     tool_definitions_for(McpProtocolStyle::platform_default())
 }
 
-/// Exact 16 MCP tool definitions for an explicit platform wire profile.
+/// Exact 18 MCP tool definitions for an explicit platform wire profile.
 pub fn tool_definitions_for(style: McpProtocolStyle) -> Vec<Value> {
     let tools = fastmcp_tool_definitions();
     match style {
@@ -337,6 +346,35 @@ fn fastmcp_tool_definitions() -> Vec<Value> {
                 "required": ["friend_name"]
             },
             "outputSchema": string_output_schema("kakaotalk_ax_open_friend"),
+            "annotations": ui
+        }),
+        json!({
+            "name": "kakaotalk_ax_friends",
+            "description": "친구 탭의 친구 목록을 읽습니다(macOS). 누르지 않고 읽기만 합니다.\n\nquery를 주면 앱의 친구 검색 결과(부분 일치·대소문자 무시는 앱 검색 그대로, 본인 프로필은 나오지 않음)를, 빈 문자열이면 전체 목록을 섹션(sections: 내 기본프로필·즐겨찾기·업데이트한 친구·생일인 친구·채널·친구 등과 표시된 수)과 함께 돌려줍니다. limit 1..1000(기본 100).\n항목은 rowIndex(이 목록 안의 행 번호)·name(표시 이름 원문)·statusMessage·section·isSelf입니다. 이름을 정확히 모를 때 이 도구로 찾은 name을 그대로 kakaotalk_ax_open_friend나 kakaotalk_ax_friend_avatar에 넘기세요. 즐겨찾기 친구는 전체 목록에서 즐겨찾기와 친구 섹션에 두 번 나옵니다.\nsearchResultCount는 검색 결과 머리글의 수(결과가 없으면 0), complete=true는 모든 행을 읽었고 이름을 못 읽은 행(unreadableRows)이 없으며 검색 수와 일치한다는 뜻입니다. truncated=true면 limit 또는 내부 상한 5000행에서 멈췄습니다. 생일·채널 요약 행과 업데이트한 친구 띠는 otherRows입니다. 섹션 머리글을 못 읽으면 다음 머리글까지 section·isSelf가 null입니다.\n요청한 검색의 결과 목록이 화면에 있는지 확인하지 못하면 friend_search_not_observed(잠시 뒤 다시 호출), 읽는 사이 검색어·행 수·행이 바뀌면 friend_list_changed_during_read입니다. 끝나면 친구 탭 검색창(friendSearchRestored)·원래 탭(paneRestored)을 되돌리고, 원래 목록이 다시 보이면 스크롤 위치도 되돌립니다(friendListScrollRestored). 키 입력·마우스를 쓰지 않습니다. Windows는 friends_unsupported입니다.\n",
+            "inputSchema": {
+                "type": "object",
+                "title": "kakaotalk_ax_friendsArguments",
+                "properties": {
+                    "query": {"title": "Query", "type": "string", "default": ""},
+                    "limit": {"title": "Limit", "type": "integer", "default": 100}
+                }
+            },
+            "outputSchema": string_output_schema("kakaotalk_ax_friends"),
+            "annotations": ui
+        }),
+        json!({
+            "name": "kakaotalk_ax_friend_avatar",
+            "description": "이름이 정확히 같은 친구의 프로필 썸네일을 친구 목록에서 잘라 PNG(imagePath)로 반환합니다(macOS). 사용자가 사진을 보고 사람을 확인하도록 보여 주는 참고 자료입니다. 사진이 맞는 사람이라는 증거로 쓰지 말고, 대상은 정확한 이름과 사용자 확인으로 정하세요.\n\n친구 탭 검색창에 이름을 넣어 정확히 같은 이름의 친구가 하나일 때만 메인 창을 ScreenCaptureKit으로 캡처해 그 행의 썸네일(화면상 약 40pt)을 자릅니다. PNG는 디스플레이 배율과 관계없이 포인트의 2배 픽셀이라 1배율 화면에서는 흐릿합니다. 프로필 팝업을 열지 않으며 원본 사진이 아닙니다(originalImage=false). 화면 기록 권한이 필요합니다.\n캡처한 뒤 다시 읽은 목록에서 같은 검색어·같은 행이고 그 이름이 하나뿐인지 확인해 아니면 friend_list_changed입니다. 없으면 friend_not_found(candidates: 앱 검색이 찾은 비슷한 이름), 동명이인 friend_name_ambiguous, 검색 결과 머리글의 수와 읽은 행이 다르면 friend_search_incomplete, 썸네일이 목록 화면 밖이면 friend_avatar_not_visible, 메인 창에 팝오버·메뉴가 떠 있으면 friend_avatar_obscured, 그 여부를 다 읽지 못하면 friend_avatar_overlay_unknown입니다. 끝나면 친구 탭 검색창·스크롤·원래 탭을 되돌립니다. 키 입력·마우스를 쓰지 않습니다. Windows는 friend_avatar_unsupported입니다.\n",
+            "inputSchema": {
+                "type": "object",
+                "title": "kakaotalk_ax_friend_avatarArguments",
+                "properties": {
+                    "friend_name": {"title": "Friend Name", "type": "string"},
+                    "output_path": {"title": "Output Path", "anyOf": [{"type": "string"}, {"type": "null"}], "default": null}
+                },
+                "required": ["friend_name"]
+            },
+            "outputSchema": image_output_schema("kakaotalk_ax_friend_avatar"),
             "annotations": ui
         }),
         json!({
@@ -639,6 +677,8 @@ impl<'a> McpServer<'a> {
             "kakaotalk_ax_search_rooms",
             "kakaotalk_ax_open",
             "kakaotalk_ax_open_friend",
+            "kakaotalk_ax_friends",
+            "kakaotalk_ax_friend_avatar",
             "kakaotalk_ax_close",
             "kakaotalk_ax_members",
             "kakaotalk_ax_read_many",
@@ -664,7 +704,7 @@ impl<'a> McpServer<'a> {
             Ok(val) => {
                 let text = serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string());
                 let mut content = vec![json!({"type": "text", "text": text})];
-                if name == "kakaotalk_ax_read_attachment"
+                if IMAGE_TOOLS.contains(&name)
                     && val.get("status").and_then(|v| v.as_str()) == Some("ok")
                 {
                     if let Some(path_str) = val.get("imagePath").and_then(|v| v.as_str()) {
@@ -684,7 +724,7 @@ impl<'a> McpServer<'a> {
                     "content": content,
                 });
                 if self.style == McpProtocolStyle::MacFastMcp {
-                    let structured = if name == "kakaotalk_ax_read_attachment" {
+                    let structured = if IMAGE_TOOLS.contains(&name) {
                         json!({"result": out["content"]})
                     } else {
                         json!({"result": text})
@@ -724,6 +764,8 @@ pub fn dispatch_method(
         "search_rooms" => "kakaotalk_ax_search_rooms",
         "open_room" => "kakaotalk_ax_open",
         "open_friend_chat" => "kakaotalk_ax_open_friend",
+        "friends" => "kakaotalk_ax_friends",
+        "friend_avatar" => "kakaotalk_ax_friend_avatar",
         "close_room" => "kakaotalk_ax_close",
         "members" => "kakaotalk_ax_members",
         "read_messages" => "kakaotalk_ax_read",
@@ -969,6 +1011,17 @@ fn dispatch_tool_inner(
         "kakaotalk_ax_open_friend" => {
             check_allowed_keys(args, &["friend_name"], allow_extra)?;
             backend.open_friend_chat(req_str(args, "friend_name")?)
+        }
+        "kakaotalk_ax_friends" => {
+            check_allowed_keys(args, &["query", "limit"], allow_extra)?;
+            backend.friends(
+                opt_str(args, "query", "")?,
+                opt_int(args, "limit", DEFAULT_FRIEND_LIMIT, fastmcp_numbers)?,
+            )
+        }
+        "kakaotalk_ax_friend_avatar" => {
+            check_allowed_keys(args, &["friend_name", "output_path"], allow_extra)?;
+            backend.friend_avatar(req_str(args, "friend_name")?, opt_nullable_str(args, "output_path")?)
         }
         "kakaotalk_ax_close" => {
             check_allowed_keys(args, &["window_title", "dismiss_modal"], allow_extra)?;

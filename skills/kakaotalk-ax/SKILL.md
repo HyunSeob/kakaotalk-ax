@@ -1,6 +1,6 @@
 ---
 name: kakaotalk-ax
-description: "카카오톡(카톡)의 방 열기·닫기·친구 1:1 대화창 열기·본문 읽기·일괄 읽기·검색·이전 대화 요청·메시지 전송을 단일 네이티브 kax CLI 및 MCP 서버로 수행한다."
+description: "카카오톡(카톡)의 방 열기·닫기·친구 목록 검색·친구 1:1 대화창 열기·본문 읽기·일괄 읽기·검색·이전 대화 요청·메시지 전송을 단일 네이티브 kax CLI 및 MCP 서버로 수행한다."
 ---
 
 # kakaotalk-ax
@@ -33,7 +33,10 @@ Windows에서도 같은 명령(`kax.exe` 또는 `kax`)을 사용한다. 채팅�
   동명 방은 중단한다. Windows 목록의 `windows_ocr` 이름과 미리보기는 탐색용이다. 열린 창의 원문 제목을 확인하고 사용한다.
   채팅 목록에 방이 없는 친구(처음 1:1로 보내는 상대)는 `kakaotalk_ax_open`이 `room_not_in_exposed_list`로 멈춘다. 그때 macOS에서
   `kakaotalk_ax_open_friend(friend_name)`(`kax ax-call open_friend_chat`)로 친구 목록에서 1:1 창을 열고, 반환된 `windowTitle`로 전송한다.
-  동명이인(`friend_name_ambiguous`)·없음(`friend_not_found`)·제목 불일치(`friend_chat_title_mismatch`)면 사용자에게 확인한다. GUI 스크립팅·키 입력으로 우회하지 않는다.
+  친구의 정확한 표시 이름을 모르면 먼저 `kakaotalk_ax_friends(query)`(`kax ax-call friends`)로 앱 검색 결과를 보고(부분 일치·대소문자 무시, 예: `mj` → `* mj *`),
+  돌려받은 `name`을 그대로 넘긴다. `friend_not_found`면 `candidates`(앱 검색이 찾은 이름)를 확인한다. 빈 `query`는 섹션이 있는 전체 목록이다(macOS).
+  사람을 사진으로 확인해야 하면 `kakaotalk_ax_friend_avatar(friend_name)`(`kax ax-call friend_avatar`)의 PNG `imagePath`를 사용자에게 보여 주고 사용자가 판단하게 한다(목록 썸네일, 화면 기록 권한 필요). 사진만으로 대상이 맞다고 단정하지 않는다.
+  동명이인(`friend_name_ambiguous`)·없음(`friend_not_found`)·제목 불일치(`friend_chat_title_mismatch`)면 사용자에게 확인한다. GUI 스크립팅·키 입력·화면 캡처로 우회하지 않는다.
 - 한 방은 `kakaotalk_ax_read`, 여러 방은 `kakaotalk_ax_read_many(window_titles=[...])`를 사용한다.
   일괄 도구가 창 열기와 읽기를 수행한다. macOS는 병렬, Windows는 포커스·클립보드 충돌 방지를 위해 순차 조회한다.
   `close_after=true`이면 그 호출이 새로 연 창만 닫는다. 창만 닫기는 `kakaotalk_ax_close`이며 초안은 보존한다.
