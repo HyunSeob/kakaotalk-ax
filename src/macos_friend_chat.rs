@@ -348,7 +348,10 @@ fn still_the_same_friend<U: FriendChatUi>(
     Ok(())
 }
 
-fn chat_windows<U: FriendChatUi>(ui: &mut U) -> Result<(Vec<U::El>, Vec<U::El>)> {
+/// `(main windows, chat windows)`.
+type SplitWindows<E> = (Vec<E>, Vec<E>);
+
+fn chat_windows<U: FriendChatUi>(ui: &mut U) -> Result<SplitWindows<U::El>> {
     let mut mains = Vec::new();
     let mut chats = Vec::new();
     for w in ui.windows()? {
