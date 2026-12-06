@@ -81,8 +81,9 @@ pub trait FriendChatUi {
     fn search_fields(&mut self) -> Result<Vec<Self::El>>;
     /// The field's text (`""` only for a really empty field; a failed read is an error).
     fn field_value(&mut self, field: &Self::El) -> Result<String>;
-    /// Opens the pane's search field (header search toggle) and returns it.
-    fn open_search(&mut self) -> Result<Self::El>;
+    /// Opens the pane's search field (header search toggle) and returns it, with `true` when
+    /// this call opened it (`false`: the field turned out to be open already).
+    fn open_search(&mut self) -> Result<(Self::El, bool)>;
     /// Replaces the search text (no key events) and confirms it.
     fn set_search(&mut self, field: &Self::El, value: &str) -> Result<()>;
     /// Closes the pane's search field with its header toggle (also clears the query).
@@ -507,7 +508,15 @@ fn open_friend_chat_steps<U: FriendChatUi>(
         0 => {
             touched.search_before = Some((false, String::new()));
             touched.search_changed = true;
-            ui.open_search()?
+            let (f, opened) = ui.open_search()?;
+            if !opened {
+                // It was open after all (missed by the first look): keep its query, which must
+                // be known before it is replaced.
+                touched.search_changed = false;
+                let query = ui.field_value(&f)?;
+                touched.search_before = Some((true, query));
+            }
+            f
         }
         1 => {
             let f = fields.into_iter().next().unwrap();
@@ -678,7 +687,7 @@ fn restore_friend_ui<U: FriendChatUi>(
             }
             let mut closed = false;
             for _ in 0..10 {
-                closed = ui.menus(cell).is_empty() && !touched.menus.iter().any(|m| ui.menu_shown(m));
+                closed = ui.menus(cell).is_empty() && !shown.iter().any(|m| ui.menu_shown(m));
                 if closed {
                     break;
                 }
@@ -726,7 +735,7 @@ fn restore_search<U: FriendChatUi>(ui: &mut U, was_open: bool, query: &str) -> R
     }
     let fields = ui.search_fields()?;
     let field = match fields.len() {
-        0 => ui.open_search()?,
+        0 => ui.open_search()?.0,
         1 => fields.into_iter().next().unwrap(),
         _ => return Ok((false, false)),
     };

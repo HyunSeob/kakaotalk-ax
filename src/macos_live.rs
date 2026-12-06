@@ -3298,9 +3298,39 @@ impl FriendChatUi for LiveFriendUi<'_> {
         cf_to_string(guard.as_ptr()).ok_or_else(unavailable)
     }
 
-    fn open_search(&mut self) -> Result<CfRef> {
+    fn open_search(&mut self) -> Result<(CfRef, bool)> {
+        let mut fields = self.search_fields()?;
+        if fields.len() == 1 {
+            return Ok((fields.remove(0), false));
+        }
+        if !fields.is_empty() {
+            return Err(KaxError::blocked("search_field_not_unique"));
+        }
         let main = self.main()?;
-        self.ctx.search_field(&main, true)
+        let buttons: Vec<CfRef> = self
+            .ctx
+            .nodes(&main, false, 0)?
+            .into_iter()
+            .filter(|n| {
+                ControlCtx::string(n, "AXRole") == "AXButton"
+                    && matches!(ControlCtx::string(n, "AXDescription").as_str(), "검색" | "Search")
+            })
+            .collect();
+        if buttons.len() != 1 {
+            return Err(KaxError::blocked("search_button_not_unique"));
+        }
+        self.ctx.act(&buttons[0], "AXPress")?;
+        let until = Instant::now() + Duration::from_secs(1);
+        loop {
+            let mut fields = self.search_fields()?;
+            if fields.len() == 1 {
+                return Ok((fields.remove(0), true));
+            }
+            if fields.len() > 1 || Instant::now() >= until {
+                return Err(KaxError::blocked("search_field_not_unique"));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     fn set_search(&mut self, field: &CfRef, value: &str) -> Result<()> {
@@ -3370,7 +3400,12 @@ impl FriendChatUi for LiveFriendUi<'_> {
                 .unwrap_or_default();
             for label in labels {
                 if Self::strict_string(&label, "AXIdentifier", UNREADABLE)? == FRIEND_DISPLAY_NAME_ID {
-                    out.push_str(&Self::strict_string(&label, "AXValue", UNREADABLE)?);
+                    // A friend always has a name: an empty one is a read that did not work.
+                    let name = Self::strict_string(&label, "AXValue", UNREADABLE)?;
+                    if name.is_empty() {
+                        return Err(KaxError::blocked(UNREADABLE));
+                    }
+                    out.push_str(&name);
                     out.push('|');
                 }
             }

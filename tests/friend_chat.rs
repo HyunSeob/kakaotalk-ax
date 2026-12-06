@@ -99,6 +99,13 @@ struct FakeApp {
     windows_fail_with_menu: bool,
     /// Closing the search (during the restore) opens a group room titled like the friend.
     room_on_close_search: bool,
+    /// The next N looks for the search field miss an open one.
+    field_misses: usize,
+    /// After the restore, the friend's window gets the focus back only on the second look, and a
+    /// group room titled like the friend opens at that moment.
+    late_focus_with_room: bool,
+    late_focus_looks: u32,
+    restored: bool,
 }
 
 impl FakeApp {
@@ -148,6 +155,10 @@ impl FakeApp {
             menu_reads_left: usize::MAX,
             windows_fail_with_menu: false,
             room_on_close_search: false,
+            field_misses: 0,
+            late_focus_with_room: false,
+            late_focus_looks: 0,
+            restored: false,
         }
     }
 
@@ -231,6 +242,10 @@ impl FriendChatUi for FakeApp {
             self.field_list_failures -= 1;
             return Err(KaxError::blocked("search_field_state_unreadable"));
         }
+        if self.field_misses > 0 {
+            self.field_misses -= 1;
+            return Ok(vec![]);
+        }
         Ok(if self.pane == Pane::Friends && self.search.is_some() {
             vec![El::Field]
         } else {
@@ -244,9 +259,10 @@ impl FriendChatUi for FakeApp {
         }
         Ok(self.search.clone().unwrap_or_default())
     }
-    fn open_search(&mut self) -> Result<El> {
+    fn open_search(&mut self) -> Result<(El, bool)> {
+        let opened = self.search.is_none();
         self.search.get_or_insert_with(String::new);
-        Ok(El::Field)
+        Ok((El::Field, opened))
     }
     fn set_search(&mut self, _field: &El, value: &str) -> Result<()> {
         if self.search.is_none() {
@@ -266,6 +282,7 @@ impl FriendChatUi for FakeApp {
     }
     fn close_search(&mut self) -> Result<()> {
         self.search = None;
+        self.restored = true;
         if self.room_on_close_search {
             self.room_on_close_search = false;
             if let Some(w) = self.windows.iter().find(|w| w.friend.is_some()) {
@@ -416,6 +433,19 @@ impl FriendChatUi for FakeApp {
         Ok(())
     }
     fn focused_window(&mut self) -> Option<El> {
+        if self.late_focus_with_room && self.restored {
+            self.late_focus_looks += 1;
+            match self.late_focus_looks {
+                1 => return Some(El::Window(0)),
+                2 => {
+                    let title = self.windows[self.focused].title.clone();
+                    self.add_window(&title, None);
+                    self.late_focus_with_room = false;
+                    return Some(El::Window(self.focused));
+                }
+                _ => {}
+            }
+        }
         Some(El::Window(self.focused))
     }
     fn has_composer(&mut self, _window: &El) -> Result<bool> {
@@ -897,6 +927,14 @@ fn a_same_named_room_opening_after_the_restore_is_not_reported_as_success() {
     let out = run(&mut app, "이동학");
     assert_eq!(out["status"], "blocked", "{out:?}");
     assert_eq!(out["reason"], "opened_window_changed");
+
+    // The room appears only together with the focus coming back (a title check done once
+    // before waiting for the focus would miss it).
+    let mut app = FakeApp::new(&["이동학"]);
+    app.late_focus_with_room = true;
+    let out = run(&mut app, "이동학");
+    assert_eq!(out["status"], "blocked", "{out:?}");
+    assert_eq!(out["reason"], "opened_window_changed");
 }
 
 #[test]
@@ -908,4 +946,19 @@ fn a_huge_unfiltered_list_still_lets_the_search_be_observed() {
     let out = run(&mut app, "이동학");
     assert_eq!(out["status"], "ok", "{out:?}");
     assert_eq!(app.search, None);
+}
+
+// --- Regression tests for the fourth review -----------------------------------------------
+
+#[test]
+fn a_search_field_missed_by_the_first_look_keeps_its_query() {
+    let mut app = FakeApp::new(&["이동학", "김철수"]);
+    app.pane = Pane::Friends;
+    app.search = Some("김철수".into());
+    app.field_misses = 1;
+    let out = run(&mut app, "이동학");
+    assert_eq!(out["status"], "ok", "{out:?}");
+    assert_eq!(app.search.as_deref(), Some("김철수"));
+    assert_eq!(out["friendSearchWasOpen"], true);
+    assert_eq!(out["friendSearchRestored"], true);
 }
