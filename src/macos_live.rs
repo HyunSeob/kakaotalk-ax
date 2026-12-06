@@ -3135,8 +3135,9 @@ static VERIFIED_SELF_SEQ: AtomicU64 = AtomicU64::new(1);
 /// Whole-call deadline of `open_friend_chat`: pane switches, the search reload (up to 3 s), the
 /// menu and the new chat window (up to 4 s) do not fit the usual 8 s control budget.
 const FRIEND_CHAT_DEADLINE: Duration = Duration::from_secs(20);
-/// Budget of the clean-up (menu, Friends search, pane) after the flow, whatever happened.
-const FRIEND_CHAT_CLEANUP: Duration = Duration::from_secs(6);
+/// Budget of the clean-up (menu, Friends search, pane) after the flow, whatever happened: putting
+/// back a query whose results equal this call's goes through an empty query (up to ~10 s).
+const FRIEND_CHAT_CLEANUP: Duration = Duration::from_secs(15);
 
 /// The live app for [`open_friend_chat_flow`], built on [`ControlCtx`]'s pane, search and focus
 /// helpers (the same ones the room list and the self-chat path use).
@@ -3156,6 +3157,56 @@ impl LiveFriendUi<'_> {
             .filter(|c| ControlCtx::string(c, "AXRole") == role)
             .collect()
     }
+
+    /// `Ok(None)` when the element has no such attribute or no value; any other failure is an
+    /// error, so a failed read is never taken for "nothing there".
+    fn strict_attr(el: &CfRef, name: &str, unreadable: &str) -> Result<Option<CfRef>> {
+        let attr = cf_string(name);
+        let mut val: CFTypeRef = std::ptr::null();
+        let rc = unsafe { AXUIElementCopyAttributeValue(el.as_ptr(), attr.as_ptr(), &mut val) };
+        match rc {
+            K_AX_ERROR_SUCCESS => Ok(unsafe { CfRef::from_owned(val) }),
+            K_AX_ERROR_ATTRIBUTE_UNSUPPORTED | K_AX_ERROR_NO_VALUE | K_AX_ERROR_NOT_IMPLEMENTED => Ok(None),
+            _ => Err(KaxError::blocked(unreadable)),
+        }
+    }
+
+    fn strict_string(el: &CfRef, name: &str, unreadable: &str) -> Result<String> {
+        match Self::strict_attr(el, name, unreadable)? {
+            None => Ok(String::new()),
+            Some(v) => cf_to_string(v.as_ptr()).ok_or_else(|| KaxError::blocked(unreadable)),
+        }
+    }
+
+    /// The text fields of the main window outside its lists, with every role and child list
+    /// read successfully: "no search field" must mean the search is closed, not that a part of
+    /// the header could not be read (then the open query would be overwritten and lost).
+    fn strict_text_fields(&mut self, el: &CfRef, depth: usize, out: &mut Vec<CfRef>) -> Result<()> {
+        const UNREADABLE: &str = "search_field_state_unreadable";
+        self.ctx.visits += 1;
+        self.ctx.check()?;
+        if depth >= 20 {
+            return Err(KaxError::blocked("accessibility_tree_depth"));
+        }
+        let role = Self::strict_string(el, "AXRole", UNREADABLE)?;
+        match role.as_str() {
+            "AXSheet" | "AXDialog" => return Err(KaxError::blocked("modal_dialog_present")),
+            "AXPopover" if depth > 0 => return Ok(()),
+            "AXTextField" | "AXSearchField" => {
+                out.push(el.clone());
+                return Ok(());
+            }
+            "AXTable" | "AXOutline" | "AXRow" | "AXCell" => return Ok(()),
+            _ => {}
+        }
+        let children = Self::strict_attr(el, "AXChildren", UNREADABLE)?
+            .map(|v| cf_to_elements(v.as_ptr()))
+            .unwrap_or_default();
+        for child in children {
+            self.strict_text_fields(&child, depth + 1, out)?;
+        }
+        Ok(())
+    }
 }
 
 impl FriendChatUi for LiveFriendUi<'_> {
@@ -3169,8 +3220,8 @@ impl FriendChatUi for LiveFriendUi<'_> {
         ControlCtx::string(window, "AXIdentifier") == "Main Window"
     }
 
-    fn title(&mut self, window: &CfRef) -> String {
-        ControlCtx::string(window, "AXTitle")
+    fn title(&mut self, window: &CfRef) -> Result<String> {
+        Self::strict_string(window, "AXTitle", "window_title_unavailable")
     }
 
     fn same(&self, a: &CfRef, b: &CfRef) -> bool {
@@ -3197,7 +3248,9 @@ impl FriendChatUi for LiveFriendUi<'_> {
 
     fn search_fields(&mut self) -> Result<Vec<CfRef>> {
         let main = self.main()?;
-        self.ctx.room_search_fields(&main)
+        let mut out = Vec::new();
+        self.strict_text_fields(&main, 0, &mut out)?;
+        Ok(out)
     }
 
     fn field_value(&mut self, field: &CfRef) -> Result<String> {
@@ -3284,6 +3337,16 @@ impl FriendChatUi for LiveFriendUi<'_> {
         Self::children_with_role(cell, "AXMenu")
     }
 
+    fn menu_shown(&mut self, menu: &CfRef) -> bool {
+        // A closed context menu's element stays alive (role, children and parent still read) but
+        // has no visible items; an unreadable state counts as shown, so it is never reported closed.
+        match Self::strict_attr(menu, "AXVisibleChildren", "menu_state_unreadable") {
+            Ok(Some(v)) => !cf_to_elements(v.as_ptr()).is_empty(),
+            Ok(None) => false,
+            Err(_) => true,
+        }
+    }
+
     fn menu_items(&mut self, menu: &CfRef) -> Vec<(CfRef, String, bool)> {
         Self::children_with_role(menu, "AXMenuItem")
             .into_iter()
@@ -3310,7 +3373,8 @@ impl FriendChatUi for LiveFriendUi<'_> {
     }
 
     fn focused_window(&mut self) -> Option<CfRef> {
-        ControlCtx::attr(&self.app, "AXFocusedWindow").or_else(|| ControlCtx::attr(&self.app, "AXMainWindow"))
+        // Only the focused window: the main window is not evidence that a window took the focus.
+        ControlCtx::attr(&self.app, "AXFocusedWindow")
     }
 
     fn has_composer(&mut self, window: &CfRef) -> Result<bool> {

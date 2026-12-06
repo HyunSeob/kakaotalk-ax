@@ -32,6 +32,7 @@ const LIST_SETTLE_QUIET: Duration = Duration::from_millis(300);
 const LIST_SETTLE_MAX: Duration = Duration::from_millis(3000);
 const MENU_WAIT: Duration = Duration::from_millis(1000);
 const WINDOW_WAIT: Duration = Duration::from_millis(4000);
+const FOCUS_BACK_WAIT: Duration = Duration::from_millis(1000);
 
 /// Main-window panes (the sidebar tabs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,7 +68,9 @@ pub trait FriendChatUi {
     /// The application's windows (main and chat windows).
     fn windows(&mut self) -> Result<Vec<Self::El>>;
     fn is_main(&mut self, window: &Self::El) -> bool;
-    fn title(&mut self, window: &Self::El) -> String;
+    /// The window's title (`""` for a window without one; a failed read is an error, so an
+    /// unread title never hides a window with the same name).
+    fn title(&mut self, window: &Self::El) -> Result<String>;
     fn same(&self, a: &Self::El, b: &Self::El) -> bool;
 
     /// The main window's selected pane, if recognised.
@@ -94,6 +97,8 @@ pub trait FriendChatUi {
     fn actions(&mut self, el: &Self::El) -> Vec<String>;
     /// Context menus currently shown on `cell`.
     fn menus(&mut self, cell: &Self::El) -> Vec<Self::El>;
+    /// Whether a menu found earlier is still shown (its element is still alive).
+    fn menu_shown(&mut self, menu: &Self::El) -> bool;
     /// `(item, title, enabled)` for each menu item.
     fn menu_items(&mut self, menu: &Self::El) -> Vec<(Self::El, String, bool)>;
     /// Performs `action`; an error when the app refused it.
@@ -101,7 +106,7 @@ pub trait FriendChatUi {
 
     /// Makes the main window the focused window (so a focus change afterwards is observable).
     fn focus_main(&mut self) -> Result<()>;
-    /// The focused (else main) window.
+    /// The focused window (`None` when it cannot be read; never the main window instead).
     fn focused_window(&mut self) -> Option<Self::El>;
     /// Whether `window` is a chat window with a composer (`false`: no composer yet / one-way);
     /// `Err(Blocked)` for a window that is not a usable chat (sheet, several composers, …).
@@ -141,15 +146,25 @@ fn list_signature<U: FriendChatUi>(ui: &mut U) -> Option<Vec<String>> {
     Some(out)
 }
 
+#[derive(Debug, PartialEq)]
+enum Settle {
+    /// The list changed and then stayed the same.
+    Settled,
+    /// The list still reads exactly as before (a new query may have the same results).
+    Unchanged,
+    /// The list did not settle into a new readable state.
+    Unsettled,
+}
+
 /// Waits for the friend list to show the results of a changed search: at least
 /// [`LIST_SETTLE_MIN`], then until it reads, differs from `before` and stayed the same for
-/// [`LIST_SETTLE_QUIET`]. `false` when that was not seen within [`LIST_SETTLE_MAX`]: the list
+/// [`LIST_SETTLE_QUIET`]. Anything else within [`LIST_SETTLE_MAX`] is not settled: the list
 /// may still show the previous query's results, so nothing may be decided from it.
 ///
 /// A list from another query that slips through can only make the friend look missing
 /// (`friend_not_found`); it can never offer another person under the name or hide one of two
 /// homonyms, because homonyms share the name string: any query lists all of them or none.
-fn wait_list_settled<U: FriendChatUi>(ui: &mut U, before: &Option<Vec<String>>) -> bool {
+fn wait_list_settled<U: FriendChatUi>(ui: &mut U, before: &Option<Vec<String>>) -> Settle {
     let started = ui.now();
     let mut current = list_signature(ui);
     let mut stable_since = ui.now();
@@ -160,16 +175,60 @@ fn wait_list_settled<U: FriendChatUi>(ui: &mut U, before: &Option<Vec<String>>) 
             && current != *before
             && now.duration_since(stable_since) >= LIST_SETTLE_QUIET
         {
-            return true;
+            return Settle::Settled;
         }
         if now.duration_since(started) >= LIST_SETTLE_MAX {
-            return false;
+            return if current.is_some() && current == *before {
+                Settle::Unchanged
+            } else {
+                Settle::Unsettled
+            };
         }
         ui.pause();
         let next = list_signature(ui);
         if next != current {
             current = next;
             stable_since = ui.now();
+        }
+    }
+}
+
+/// The list signature, read again for up to a second while the list cannot be read (it may be
+/// reloading right after a pane switch).
+fn readable_signature<U: FriendChatUi>(ui: &mut U) -> Option<Vec<String>> {
+    for _ in 0..20 {
+        if let Some(sig) = list_signature(ui) {
+            return Some(sig);
+        }
+        ui.pause();
+    }
+    list_signature(ui)
+}
+
+/// Replaces the search text with `query` and waits until the list shows its results. `false`
+/// when that was not seen (the text is set either way), also when the list could not be read
+/// before the change: without that comparison the previous query's results could pass for these.
+///
+/// The previous query's results can equal the new one's ("이동" and "이동학" may both list only
+/// 이동학), so a list that never changes says nothing. Then the search goes through an empty
+/// query once: its full list differs, so the new results are seen arriving after it.
+fn apply_search<U: FriendChatUi>(ui: &mut U, field: &U::El, query: &str) -> Result<bool> {
+    let before = readable_signature(ui);
+    ui.set_search(field, query)?;
+    if before.is_none() {
+        return Ok(false);
+    }
+    match wait_list_settled(ui, &before) {
+        Settle::Settled => Ok(true),
+        Settle::Unsettled => Ok(false),
+        Settle::Unchanged if query.is_empty() => Ok(false),
+        Settle::Unchanged => {
+            ui.set_search(field, "")?;
+            let cleared = wait_list_settled(ui, &before) == Settle::Settled;
+            let full = list_signature(ui);
+            // The text goes back to `query` whatever happened: it is what the caller asked for.
+            ui.set_search(field, query)?;
+            Ok(cleared && full.is_some() && wait_list_settled(ui, &full) == Settle::Settled)
         }
     }
 }
@@ -283,6 +342,8 @@ struct Touched<E> {
     search_changed: bool,
     /// The cell this call showed a context menu on.
     menu_cell: Option<E>,
+    /// The menus seen on it (closed by these handles even if the cell can no longer be read).
+    menus: Vec<E>,
 }
 
 impl<E> Default for Touched<E> {
@@ -293,6 +354,7 @@ impl<E> Default for Touched<E> {
             search_before: None,
             search_changed: false,
             menu_cell: None,
+            menus: Vec::new(),
         }
     }
 }
@@ -316,12 +378,23 @@ pub fn open_friend_chat_flow<U: FriendChatUi>(
     ui.begin_cleanup();
     let restore = restore_friend_ui(ui, &touched);
     let mut out = match outcome {
-        Ok((m, opened)) => {
-            if let Some(window) = opened {
-                let _ = ui.raise(&window);
+        Ok((m, Some(window))) => {
+            let _ = ui.raise(&window);
+            // Restoring used the main window for a while: the window must still be there, the
+            // only one with the name, and have the focus again before it is reported.
+            match verify_opened_window(ui, &window, name) {
+                Ok(()) => m,
+                Err(KaxError::Blocked(reason)) => {
+                    let mut b = blocked_map(&reason);
+                    b.insert("windowTitle".to_string(), json!(name));
+                    let opened = m.get("alreadyOpen") == Some(&json!(false));
+                    b.insert("windowOpened".to_string(), json!(opened));
+                    b
+                }
+                Err(e) => return Err(e),
             }
-            m
         }
+        Ok((m, None)) => m,
         Err(KaxError::Blocked(reason)) => blocked_map(&reason),
         Err(e) => return Err(e),
     };
@@ -350,6 +423,35 @@ fn still_the_same_friend<U: FriendChatUi>(
         return Err(changed());
     }
     Ok(())
+}
+
+/// `window` is the only window titled `title` (every window's title read; none failed).
+fn only_window_titled<U: FriendChatUi>(ui: &mut U, window: &U::El, title: &str) -> Result<bool> {
+    let mut matching = Vec::new();
+    for w in ui.windows()? {
+        if ui.title(&w)? == title {
+            matching.push(w);
+        }
+    }
+    Ok(matching.len() == 1 && ui.same(&matching[0], window))
+}
+
+/// Right before reporting success: the opened window is still the only one titled `name` and
+/// has the focus (given a moment after being raised).
+fn verify_opened_window<U: FriendChatUi>(ui: &mut U, window: &U::El, name: &str) -> Result<()> {
+    if !only_window_titled(ui, window, name)? {
+        return Err(KaxError::blocked("opened_window_changed"));
+    }
+    let until = ui.now() + FOCUS_BACK_WAIT;
+    loop {
+        if ui.focused_window().is_some_and(|f| ui.same(&f, window)) {
+            return Ok(());
+        }
+        if ui.now() >= until {
+            return Err(KaxError::blocked("opened_window_focus_not_observed"));
+        }
+        ui.pause();
+    }
 }
 
 /// `(main windows, chat windows)`.
@@ -407,10 +509,8 @@ fn open_friend_chat_steps<U: FriendChatUi>(
         _ => return Err(KaxError::blocked("search_field_not_unique")),
     };
     if ui.field_value(&field)? != name {
-        let before = list_signature(ui);
         touched.search_changed = true;
-        ui.set_search(&field, name)?;
-        if !wait_list_settled(ui, &before) {
+        if !apply_search(ui, &field, name)? {
             return Err(KaxError::blocked("friend_search_not_observed"));
         }
     }
@@ -443,6 +543,9 @@ fn open_friend_chat_steps<U: FriendChatUi>(
     let menu_until = ui.now() + MENU_WAIT;
     let item = loop {
         let menus = ui.menus(&cell);
+        if !menus.is_empty() {
+            touched.menus = menus.clone();
+        }
         if let Some(item) = select_friend_chat_menu_item(ui, &menus) {
             break item;
         }
@@ -452,6 +555,19 @@ fn open_friend_chat_steps<U: FriendChatUi>(
         ui.pause();
     };
     still_the_same_friend(ui, &field, &cell, name)?;
+    // Last look right before the press: a window that opened while the menu was up (a group room
+    // named like the friend, say) must not be taken for the one this press opens.
+    let (_, chats_now) = chat_windows(ui)?;
+    if chats_now.len() != before_chats.len()
+        || chats_now
+            .iter()
+            .any(|w| !before_chats.iter().any(|b| ui.same(b, w)))
+    {
+        return Err(KaxError::blocked("windows_changed_before_press"));
+    }
+    if !ui.focused_window().is_some_and(|f| ui.same(&f, &main)) {
+        return Err(KaxError::blocked("main_window_focus_not_observed"));
+    }
     ui.perform(&item, "AXPress")?;
 
     let window_until = ui.now() + WINDOW_WAIT;
@@ -463,7 +579,7 @@ fn open_friend_chat_steps<U: FriendChatUi>(
             resolve_friend_chat_window(&before_chats, &now_chats, focused.as_ref(), same)?
         {
             // A new window may get its title a moment after it appears.
-            if found.1 || !ui.title(&found.0).is_empty() || ui.now() >= window_until {
+            if found.1 || !ui.title(&found.0).unwrap_or_default().is_empty() || ui.now() >= window_until {
                 break found;
             }
         }
@@ -475,7 +591,7 @@ fn open_friend_chat_steps<U: FriendChatUi>(
                 .collect();
             if let [w] = new.as_slice() {
                 let mut m = blocked_map("opened_window_not_focused");
-                m.insert("openedWindowTitle".to_string(), json!(ui.title(w)));
+                m.insert("openedWindowTitle".to_string(), json!(ui.title(w).unwrap_or_default()));
                 m.insert("windowOpened".to_string(), json!(true));
                 return Ok((m, None));
             }
@@ -484,20 +600,14 @@ fn open_friend_chat_steps<U: FriendChatUi>(
         ui.pause();
     };
 
-    let actual_title = ui.title(&candidate);
+    let actual_title = ui.title(&candidate)?;
     if actual_title != name {
         let mut m = blocked_map("friend_chat_title_mismatch");
         m.insert("openedWindowTitle".to_string(), json!(actual_title));
         m.insert("windowOpened".to_string(), json!(!already_open));
         return Ok((m, None));
     }
-    let mut same_title = 0usize;
-    for w in ui.windows()? {
-        if ui.title(&w) == actual_title {
-            same_title += 1;
-        }
-    }
-    if same_title != 1 {
+    if !only_window_titled(ui, &candidate, &actual_title)? {
         return Err(KaxError::blocked("target_room_window_ambiguous"));
     }
 
@@ -544,30 +654,40 @@ fn restore_friend_ui<U: FriendChatUi>(
 ) -> Vec<(String, Value)> {
     let mut out = Vec::new();
     if let Some(cell) = &touched.menu_cell {
-        let menus = ui.menus(cell);
-        if !menus.is_empty() {
-            for menu in &menus {
+        let mut menus = touched.menus.clone();
+        for m in ui.menus(cell) {
+            if !menus.iter().any(|k| ui.same(k, &m)) {
+                menus.push(m);
+            }
+        }
+        let shown: Vec<U::El> = menus.into_iter().filter(|m| ui.menu_shown(m)).collect();
+        if !shown.is_empty() {
+            for menu in &shown {
                 let _ = ui.perform(menu, "AXCancel");
             }
-            let mut closed = ui.menus(cell).is_empty();
+            let mut closed = false;
             for _ in 0..10 {
+                closed = ui.menus(cell).is_empty() && !shown.iter().any(|m| ui.menu_shown(m));
                 if closed {
                     break;
                 }
                 ui.pause();
-                closed = ui.menus(cell).is_empty();
             }
             out.push(("menuClosed".to_string(), json!(closed)));
         }
     }
     if let Some((was_open, query)) = &touched.search_before {
         out.push(("friendSearchWasOpen".to_string(), json!(was_open)));
-        let restored = if !touched.search_changed {
-            true
+        let (restored, observed) = if !touched.search_changed {
+            (true, true)
         } else {
-            restore_search(ui, *was_open, query).unwrap_or(false)
+            restore_search(ui, *was_open, query).unwrap_or((false, false))
         };
         out.push(("friendSearchRestored".to_string(), json!(restored)));
+        if !observed {
+            // The text is back, but the list was not seen showing its results yet.
+            out.push(("friendListRefreshObserved".to_string(), json!(false)));
+        }
     }
     if touched.pane_switched {
         let restored = match touched.started_pane {
@@ -583,29 +703,26 @@ fn restore_friend_ui<U: FriendChatUi>(
     out
 }
 
-fn restore_search<U: FriendChatUi>(ui: &mut U, was_open: bool, query: &str) -> Result<bool> {
+/// `(search text and state restored, list seen showing the restored query)`.
+fn restore_search<U: FriendChatUi>(ui: &mut U, was_open: bool, query: &str) -> Result<(bool, bool)> {
     // The search lives in the Friends pane: make sure it is the one shown.
     if ui.current_pane() != Some(Pane::Friends) {
         ui.switch_pane(Pane::Friends)?;
     }
     if !was_open {
         ui.close_search()?;
-        return Ok(ui.search_fields()?.is_empty());
+        return Ok((ui.search_fields()?.is_empty(), true));
     }
     let fields = ui.search_fields()?;
     let field = match fields.len() {
         0 => ui.open_search()?,
         1 => fields.into_iter().next().unwrap(),
-        _ => return Ok(false),
+        _ => return Ok((false, false)),
     };
-    if ui.field_value(&field)? != query {
-        let before = list_signature(ui);
-        ui.set_search(&field, query)?;
-        // Leave only once the list shows the restored query: the app applies a query after a
-        // delay, and a call right after this one must not read this call's results as the
-        // list "before" its own search (it would then never see its results arrive).
-        wait_list_settled(ui, &before);
-    }
+    // Leave only once the list shows the restored query: the app applies a query after a delay,
+    // and a call right after this one must not read this call's results as the list "before"
+    // its own search.
+    let observed = ui.field_value(&field)? == query || apply_search(ui, &field, query)?;
     let fields = ui.search_fields()?;
-    Ok(fields.len() == 1 && ui.field_value(&fields[0])? == query)
+    Ok((fields.len() == 1 && ui.field_value(&fields[0])? == query, observed))
 }

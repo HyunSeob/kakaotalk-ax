@@ -65,7 +65,8 @@ struct FakeApp {
     /// A new query shows its results only this many polls after it was set.
     search_delay_ticks: u64,
     search_set_at: Option<u64>,
-    previous_search: Option<String>,
+    /// The query whose results the list shows while a newer one is still pending.
+    displayed: Option<String>,
     /// A window with this title (another room) appears when the search changes.
     window_on_search: Option<String>,
     /// Pressing "채팅하기" does nothing.
@@ -79,6 +80,21 @@ struct FakeApp {
     fail_press: bool,
     /// Rows the call may still scan before its budget is spent.
     budget_left: Option<usize>,
+    /// A group room with this title opens and takes the focus when the context menu is shown.
+    window_on_menu: Option<String>,
+    /// Titles of these windows cannot be read.
+    unreadable_titles: Vec<usize>,
+    /// Closing the search (during the restore) closes the friend's window and opens a group room
+    /// with the same title.
+    swap_window_on_close_search: bool,
+    /// The next N reads of the header's text fields fail.
+    field_list_failures: usize,
+    /// The next N reads of the friend list fail.
+    list_read_failures: usize,
+    /// Once a menu is shown, the cell lists it only this many times (then its children can no
+    /// longer be read, while the menu stays open).
+    menu_reads: Option<usize>,
+    menu_reads_left: usize,
 }
 
 impl FakeApp {
@@ -111,7 +127,7 @@ impl FakeApp {
             field_read_failures: 0,
             search_delay_ticks: 0,
             search_set_at: None,
-            previous_search: None,
+            displayed: None,
             window_on_search: None,
             press_noop: false,
             no_focus_on_open: false,
@@ -119,16 +135,25 @@ impl FakeApp {
             swap_on_menu: false,
             fail_press: false,
             budget_left: None,
+            window_on_menu: None,
+            unreadable_titles: Vec::new(),
+            swap_window_on_close_search: false,
+            field_list_failures: 0,
+            list_read_failures: 0,
+            menu_reads: None,
+            menu_reads_left: usize::MAX,
         }
     }
 
     /// Friends shown by the outline: filtered by the search text when it is open.
+    fn search_pending(&self) -> bool {
+        self.search_set_at
+            .is_some_and(|at| self.ticks - at < self.search_delay_ticks)
+    }
+
     fn shown(&self) -> Vec<String> {
-        let delayed = self
-            .search_set_at
-            .is_some_and(|at| self.ticks - at < self.search_delay_ticks);
-        let search = if delayed {
-            &self.previous_search
+        let search = if self.search_pending() {
+            &self.displayed
         } else {
             &self.search
         };
@@ -169,10 +194,13 @@ impl FriendChatUi for FakeApp {
     fn is_main(&mut self, window: &El) -> bool {
         matches!(window, El::Window(i) if self.windows[*i].main)
     }
-    fn title(&mut self, window: &El) -> String {
+    fn title(&mut self, window: &El) -> Result<String> {
         match window {
-            El::Window(i) => self.windows[*i].title.clone(),
-            _ => String::new(),
+            El::Window(i) if self.unreadable_titles.contains(i) => {
+                Err(KaxError::blocked("window_title_unavailable"))
+            }
+            El::Window(i) => Ok(self.windows[*i].title.clone()),
+            _ => Ok(String::new()),
         }
     }
     fn same(&self, a: &El, b: &El) -> bool {
@@ -190,6 +218,10 @@ impl FriendChatUi for FakeApp {
         Ok(())
     }
     fn search_fields(&mut self) -> Result<Vec<El>> {
+        if self.field_list_failures > 0 {
+            self.field_list_failures -= 1;
+            return Err(KaxError::blocked("search_field_state_unreadable"));
+        }
         Ok(if self.pane == Pane::Friends && self.search.is_some() {
             vec![El::Field]
         } else {
@@ -211,7 +243,12 @@ impl FriendChatUi for FakeApp {
         if self.search.is_none() {
             return Err(KaxError::blocked("search_text_edit_failed"));
         }
-        self.previous_search = self.search.replace(value.to_string());
+        // Until the new query applies, the list keeps showing what it showed (a query replaced
+        // before it applied never shows at all).
+        if !self.search_pending() {
+            self.displayed = self.search.clone();
+        }
+        self.search = Some(value.to_string());
         self.search_set_at = Some(self.ticks);
         if let Some(t) = self.window_on_search.take() {
             self.add_window(&t, None);
@@ -220,9 +257,24 @@ impl FriendChatUi for FakeApp {
     }
     fn close_search(&mut self) -> Result<()> {
         self.search = None;
+        if self.swap_window_on_close_search {
+            self.swap_window_on_close_search = false;
+            if let Some(pos) = self.windows.iter().position(|w| w.friend.is_some()) {
+                // Window indices are the identities: the friend's slot gets another room and the
+                // same-named group room is a different (new) window.
+                let title = std::mem::replace(&mut self.windows[pos].title, "다른 방".into());
+                self.windows[pos].friend = None;
+                self.add_window(&title, None);
+                self.focused = self.windows.len() - 1;
+            }
+        }
         Ok(())
     }
     fn friend_rows(&mut self) -> Result<Vec<El>> {
+        if self.list_read_failures > 0 {
+            self.list_read_failures -= 1;
+            return Err(KaxError::blocked("friend_rows_unavailable"));
+        }
         let mut rows = vec![El::HeaderRow];
         rows.extend((0..self.shown().len()).map(El::Row));
         Ok(rows)
@@ -255,9 +307,15 @@ impl FriendChatUi for FakeApp {
             _ => vec![],
         }
     }
+    fn menu_shown(&mut self, menu: &El) -> bool {
+        matches!(menu, El::Menu(i) if self.open_menu == Some(*i))
+    }
     fn menus(&mut self, cell: &El) -> Vec<El> {
         match (cell, self.open_menu) {
-            (El::Cell(i), Some(open)) if *i == open => vec![El::Menu(open)],
+            (El::Cell(i), Some(open)) if *i == open && self.menu_reads_left > 0 => {
+                self.menu_reads_left -= 1;
+                vec![El::Menu(open)]
+            }
             _ => vec![],
         }
     }
@@ -273,6 +331,11 @@ impl FriendChatUi for FakeApp {
         match (el, action) {
             (El::Cell(i), "AXShowMenu") => {
                 self.open_menu = Some(*i);
+                self.menu_reads_left = self.menu_reads.unwrap_or(usize::MAX);
+                if let Some(t) = self.window_on_menu.take() {
+                    self.add_window(&t, None);
+                    self.focused = self.windows.len() - 1;
+                }
                 if self.swap_on_menu {
                     self.friends.reverse();
                 }
@@ -659,4 +722,116 @@ fn back_to_back_calls_with_a_slow_search_both_work() {
     assert_eq!(second["status"], "ok", "{second:?}");
     assert_eq!(second["alreadyOpen"], true);
     assert_eq!(app.search.as_deref(), Some("이민섭"));
+}
+
+// --- Regression tests for the second review -----------------------------------------------
+
+#[test]
+fn a_same_named_room_opening_while_the_menu_is_up_blocks_the_press() {
+    let mut app = FakeApp::new(&["이동학"]);
+    app.window_on_menu = Some("이동학".into());
+    app.press_noop = true;
+    let out = run(&mut app, "이동학");
+    assert_eq!(out["status"], "blocked", "{out:?}");
+    assert_eq!(out["reason"], "windows_changed_before_press");
+    assert!(app.pressed.is_empty());
+    assert_eq!(app.open_menu, None);
+    assert_eq!(app.search, None);
+}
+
+#[test]
+fn an_unreadable_title_of_another_window_blocks_instead_of_hiding_a_duplicate() {
+    let mut app = FakeApp::new(&["이동학"]);
+    // A group room with the friend's name whose title cannot be read.
+    app.add_window("이동학", None);
+    app.unreadable_titles = vec![1];
+    let out = run(&mut app, "이동학");
+    assert_eq!(out["status"], "blocked", "{out:?}");
+    assert_eq!(out["reason"], "window_title_unavailable");
+}
+
+#[test]
+fn a_window_swapped_while_restoring_is_not_reported_as_the_friend() {
+    let mut app = FakeApp::new(&["이동학"]);
+    app.swap_window_on_close_search = true;
+    let out = run(&mut app, "이동학");
+    assert_eq!(out["status"], "blocked", "{out:?}");
+    assert_eq!(out["reason"], "opened_window_changed");
+    assert_eq!(out["windowOpened"], true);
+    assert!(out.get("verifiedVia").is_none());
+    assert_eq!(app.search, None);
+}
+
+#[test]
+fn an_unreadable_search_state_changes_nothing() {
+    let mut app = FakeApp::new(&["이동학"]);
+    app.pane = Pane::Friends;
+    app.search = Some("김철수".into());
+    app.field_list_failures = 1;
+    let out = run(&mut app, "이동학");
+    assert_eq!(out["reason"], "search_field_state_unreadable");
+    assert_eq!(app.search.as_deref(), Some("김철수"));
+    assert!(out.get("friendSearchRestored").is_none());
+}
+
+#[test]
+fn a_list_unreadable_before_the_search_blocks_instead_of_trusting_old_results() {
+    let mut app = FakeApp::new(&["이동학", "이민섭"]);
+    app.pane = Pane::Friends;
+    app.search = Some("이민섭".into());
+    app.list_read_failures = 30;
+    let out = run(&mut app, "이동학");
+    assert_eq!(out["reason"], "friend_search_not_observed", "{out:?}");
+    assert!(app.pressed.is_empty());
+    assert_eq!(app.search.as_deref(), Some("이민섭"));
+
+    // A list that is unreadable only for a moment is waited for.
+    let mut app = FakeApp::new(&["이동학", "이민섭"]);
+    app.list_read_failures = 5;
+    let out = run(&mut app, "이동학");
+    assert_eq!(out["status"], "ok", "{out:?}");
+}
+
+#[test]
+fn a_restore_whose_results_never_show_says_so() {
+    let mut app = FakeApp::new(&["이동학", "이민섭"]);
+    app.pane = Pane::Friends;
+    app.search = Some("이민섭".into());
+    let out = run(&mut app, "이동학");
+    assert!(out.get("friendListRefreshObserved").is_none(), "{out:?}");
+
+    let mut app = FakeApp::new(&["이동학", "이민섭"]);
+    app.pane = Pane::Friends;
+    app.search = Some("이민섭".into());
+    app.search_delay_ticks = 70;
+    let out = run(&mut app, "이동학");
+    assert_eq!(out["friendSearchRestored"], true);
+    assert_eq!(out["friendListRefreshObserved"], false, "{out:?}");
+}
+
+#[test]
+fn a_menu_the_cell_no_longer_lists_is_still_closed() {
+    let mut app = FakeApp::new(&["이동학"]);
+    app.fail_press = true;
+    app.menu_reads = Some(1);
+    let out = run(&mut app, "이동학");
+    assert_eq!(out["reason"], "ax_action_failed");
+    assert_eq!(app.open_menu, None, "menu left open");
+    assert_eq!(out["menuClosed"], true);
+}
+
+#[test]
+fn a_previous_query_with_the_same_results_still_finds_the_friend() {
+    // "이동" lists only 이동학, exactly what "이동학" lists.
+    let mut app = FakeApp::new(&["이동학"]);
+    app.pane = Pane::Friends;
+    app.search = Some("이동".into());
+    let out = run(&mut app, "이동학");
+    assert_eq!(out["status"], "ok", "{out:?}");
+    assert_eq!(app.search.as_deref(), Some("이동"));
+    assert_eq!(out["friendSearchRestored"], true);
+    // And right away again.
+    let out = run(&mut app, "이동학");
+    assert_eq!(out["status"], "ok", "{out:?}");
+    assert_eq!(out["alreadyOpen"], true);
 }
