@@ -3287,6 +3287,8 @@ static VERIFIED_SELF_WINDOWS: OnceLock<Mutex<HashMap<String, VerifiedSelfWindow>
 static VERIFIED_SELF_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Accessibility descriptions of the profile thumbnail button in a Friends list cell.
+/// How deep [`LiveFriendUi::overlays`] looks into the main window (deeper is an error).
+const OVERLAY_SCAN_DEPTH: usize = 30;
 const FRIEND_PROFILE_LABELS: &[&str] = &["프로필", "Profile"];
 
 /// Whole-call deadline of `open_friend_chat` (also `friends` and `friend_avatar`): pane switches, the search reload (up to 3 s), the
@@ -3351,23 +3353,29 @@ impl LiveFriendUi<'_> {
     }
 
     /// Popovers and menus shown in the main window (a profile popover, a context menu): they
-    /// could cover the thumbnail the capture crops. Web areas (the ad) are not entered.
+    /// could cover the thumbnail the capture crops. Web areas (the ad) are not entered. Every
+    /// role and child list must be read, within [`OVERLAY_SCAN_DEPTH`] levels: a part that was not
+    /// looked at could hold a popover (`friend_avatar_overlay_unknown`).
     fn overlays(&mut self, el: &CfRef, depth: usize, found: &mut usize) -> Result<()> {
+        const UNKNOWN: &str = "friend_avatar_overlay_unknown";
         self.ctx.visits += 1;
         self.ctx.check()?;
-        if depth > 14 {
-            return Ok(());
+        if depth > OVERLAY_SCAN_DEPTH {
+            return Err(KaxError::blocked(UNKNOWN));
         }
-        let role = ControlCtx::string(el, "AXRole");
-        match role.as_str() {
+        match Self::strict_string(el, "AXRole", UNKNOWN)?.as_str() {
             "AXPopover" | "AXMenu" | "AXSheet" | "AXDialog" => {
                 *found += 1;
                 return Ok(());
             }
             "AXWebArea" => return Ok(()),
+            "" => return Err(KaxError::blocked(UNKNOWN)),
             _ => {}
         }
-        for child in ControlCtx::elements(el, "AXChildren") {
+        let children = Self::strict_attr(el, "AXChildren", UNKNOWN)?
+            .map(|v| cf_to_elements(v.as_ptr()))
+            .unwrap_or_default();
+        for child in children {
             self.overlays(&child, depth + 1, found)?;
         }
         Ok(())
@@ -3708,8 +3716,11 @@ impl FriendChatUi for LiveFriendUi<'_> {
             );
             let mut cells = Vec::new();
             for child in Self::strict_children(row)? {
-                if Self::strict_string(&child, "AXRole", UNREADABLE)? == "AXCell" {
-                    cells.push(child);
+                match Self::strict_string(&child, "AXRole", UNREADABLE)?.as_str() {
+                    "AXCell" => cells.push(child),
+                    // A child without a role could be the cell: the row cannot be told.
+                    "" => return Err(KaxError::blocked(UNREADABLE)),
+                    _ => {}
                 }
             }
             facts.cells = cells.len();

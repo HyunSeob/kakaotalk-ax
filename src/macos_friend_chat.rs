@@ -262,8 +262,8 @@ fn loose_signature<U: FriendChatUi>(ui: &mut U) -> Option<(usize, Vec<FriendRowF
 }
 
 /// Waits until the list reads the same for [`LIST_SETTLE_QUIET`] (`false`: not within
-/// [`LIST_SETTLE_MAX`]). Used when the search text is already what is wanted: a query typed a
-/// moment ago may still be replacing the previous query's results.
+/// [`LIST_SETTLE_MAX`]). Used when the search field is already empty: a query cleared a moment
+/// ago may still be giving way to the whole list.
 fn wait_list_stable<U: FriendChatUi>(ui: &mut U) -> bool {
     let started = ui.now();
     let mut current = loose_signature(ui);
@@ -292,7 +292,7 @@ fn wait_list_stable<U: FriendChatUi>(ui: &mut U) -> bool {
 /// The previous query's results can equal the new one's ("이동" and "이동학" may both list only
 /// 이동학), so a list that never changes says nothing. With `via_empty`, the search then goes
 /// through an empty query once: its full list differs, so the new results are seen arriving
-/// after it. (Restoring does not: the original text stays put, unobserved if need be.)
+/// after it.
 fn apply_search<U: FriendChatUi>(
     ui: &mut U,
     field: &U::El,
@@ -317,6 +317,20 @@ fn apply_search<U: FriendChatUi>(
             Ok(cleared && full.is_some() && wait_list_settled(ui, &full) == Settle::Settled)
         }
     }
+}
+
+/// Shows `query`'s results again when the field already holds `query`: what the list shows then
+/// cannot be told apart from a previous query's results the app has not replaced, so the text
+/// goes through an empty query (the whole list) and back, and the results are seen arriving.
+/// `false` when that was not seen (the text is `query` again either way).
+fn reapply_search<U: FriendChatUi>(ui: &mut U, field: &U::El, query: &str) -> Result<bool> {
+    let before = readable_signature(ui);
+    ui.set_search(field, "")?;
+    // `Unchanged`: the whole list was shown already (the query had not been applied).
+    let cleared = before.is_some() && wait_list_settled(ui, &before) != Settle::Unsettled;
+    let full = list_signature(ui);
+    ui.set_search(field, query)?;
+    Ok(cleared && full.is_some() && wait_list_settled(ui, &full) == Settle::Settled)
 }
 
 /// The unique friend cell named exactly `name`. Every row must be understood before deciding:
@@ -444,6 +458,9 @@ pub struct FriendListing {
     pub titled_headers: usize,
     pub untitled_headers: usize,
     section: Option<String>,
+    /// A row that may have been a section header could not be read: the rows after it belong to
+    /// a section not known (`section` and `isSelf` are `null` until the next header).
+    section_unknown: bool,
     limit: usize,
 }
 
@@ -459,8 +476,11 @@ impl FriendListing {
     /// (stop reading; [`FriendListing::truncated`] is set).
     pub fn push(&mut self, row_index: usize, facts: FriendRowFacts) -> bool {
         if facts.unreliable {
-            if facts.level != Some(0) {
+            if facts.level == Some(1) {
                 self.person_rows += 1;
+            } else {
+                // A header (or a row whose level is unknown) was missed.
+                self.section_unknown = true;
             }
             self.unreadable_rows.push(row_index);
             return true;
@@ -478,6 +498,7 @@ impl FriendListing {
                     self.titled_headers += 1;
                 }
                 self.section = title.clone();
+                self.section_unknown = false;
                 self.sections.push(json!({"rowIndex": row_index, "title": title, "count": count}));
             }
             Some(1) if facts.cells == 1 && facts.has_menu => {
@@ -487,21 +508,25 @@ impl FriendListing {
                         return false;
                     }
                     self.person_rows += 1;
-                    let is_self = self
-                        .section
-                        .as_deref()
-                        .is_some_and(|s| SELF_SECTION_TITLES.contains(&s));
+                    let is_self = if self.section_unknown {
+                        Value::Null
+                    } else {
+                        json!(self
+                            .section
+                            .as_deref()
+                            .is_some_and(|s| SELF_SECTION_TITLES.contains(&s)))
+                    };
                     self.items.push(json!({
                         "rowIndex": row_index,
                         "name": facts.names[0],
                         "statusMessage": facts.status_message,
-                        "section": self.section,
+                        "section": self.section_value(),
                         "isSelf": is_self,
                     }));
                 } else if facts.name_labels == 0 && facts.has_nested_list {
                     self.other_rows.push(json!({
                         "rowIndex": row_index,
-                        "section": self.section,
+                        "section": self.section_value(),
                         "kind": "nested_list",
                         "text": Value::Null,
                     }));
@@ -513,7 +538,7 @@ impl FriendListing {
             Some(1) if facts.cells == 1 && facts.names.len() == 1 => {
                 self.other_rows.push(json!({
                     "rowIndex": row_index,
-                    "section": self.section,
+                    "section": self.section_value(),
                     "kind": "summary",
                     "text": facts.names[0],
                 }));
@@ -521,25 +546,54 @@ impl FriendListing {
             Some(_) => {
                 self.other_rows.push(json!({
                     "rowIndex": row_index,
-                    "section": self.section,
+                    "section": self.section_value(),
                     "kind": "unknown",
                     "text": facts.names.first().or(facts.texts.first()),
                 }));
             }
-            None => self.unreadable_rows.push(row_index),
+            None => {
+                self.section_unknown = true;
+                self.unreadable_rows.push(row_index);
+            }
         }
         true
     }
 
+    fn section_value(&self) -> Value {
+        if self.section_unknown {
+            Value::Null
+        } else {
+            json!(self.section)
+        }
+    }
+
+    /// The number of results a search's rows show: its header's count, or 0 for the app's
+    /// "no results" list (KakaoTalk Mac 26.x: a single header without title or count, nothing
+    /// else). `None` when neither was read.
+    pub fn result_count(&self) -> Option<i64> {
+        if self.search_count.is_none()
+            && self.untitled_headers == 1
+            && self.titled_headers == 0
+            && self.person_rows == 0
+            && self.other_rows.is_empty()
+            && self.unreadable_rows.is_empty()
+        {
+            Some(0)
+        } else {
+            self.search_count
+        }
+    }
+
     /// The rows are one search's complete results: a single untitled header whose count is the
-    /// number of person rows, all of them named, nothing else (no section of the whole list).
+    /// number of person rows (none: the "no results" header), all of them named, nothing else
+    /// (no section of the whole list).
     pub fn is_complete_search(&self) -> bool {
         self.untitled_headers == 1
             && self.titled_headers == 0
             && self.other_rows.is_empty()
             && self.unreadable_rows.is_empty()
             && !self.truncated
-            && self.search_count == Some(self.person_rows as i64)
+            && self.result_count() == Some(self.person_rows as i64)
     }
 }
 
@@ -807,16 +861,25 @@ fn prepare_friend_search<U: FriendChatUi>(
         }
         _ => return Err(KaxError::blocked("search_field_not_unique")),
     };
-    if ui.field_value(&field)? != query {
-        if !touched.search_changed {
-            touched.scroll_before = ui.list_scroll();
-            touched.list_before = loose_signature(ui);
-        }
-        touched.search_changed = true;
-        if !apply_search(ui, &field, query, true)? {
+    let same_text = ui.field_value(&field)? == query;
+    if same_text && query.is_empty() {
+        // The whole list: callers check it shows titled sections only, nothing a search shows.
+        if !wait_list_stable(ui) {
             return Err(KaxError::blocked("friend_search_not_observed"));
         }
-    } else if !wait_list_stable(ui) {
+        return Ok(Some(field));
+    }
+    if !touched.search_changed {
+        touched.scroll_before = ui.list_scroll();
+        touched.list_before = loose_signature(ui);
+    }
+    touched.search_changed = true;
+    let seen = if same_text {
+        reapply_search(ui, &field, query)?
+    } else {
+        apply_search(ui, &field, query, true)?
+    };
+    if !seen {
         return Err(KaxError::blocked("friend_search_not_observed"));
     }
     Ok(Some(field))
@@ -1079,7 +1142,9 @@ fn restore_search<U: FriendChatUi>(ui: &mut U, was_open: bool, query: &str) -> R
     // Leave only once the list shows the restored query: the app applies a query after a delay,
     // and a call right after this one must not read this call's results as the list "before"
     // its own search.
-    let observed = ui.field_value(&field)? == query || apply_search(ui, &field, query, false)?;
+    // Through an empty query when the original results read like this call's (the same people
+    // found by both queries), so the original list is seen back before its scroll is restored.
+    let observed = ui.field_value(&field)? == query || apply_search(ui, &field, query, true)?;
     let fields = ui.search_fields()?;
     Ok((fields.len() == 1 && ui.field_value(&fields[0])? == query, observed))
 }
@@ -1144,17 +1209,16 @@ fn list_friends_steps<U: FriendChatUi>(
     if listing.person_rows > 0 && listing.items.is_empty() {
         return Err(KaxError::blocked("friend_list_layout_unknown"));
     }
-    // The list must be the one asked for: a search shows one untitled header (none with no
+    // The list must be the one asked for: a search shows one untitled header (also with no
     // results), the whole list only titled sections. Anything else is another list still on
-    // screen (the previous query's results, or the whole list before a query applied).
-    let shows_search = listing.titled_headers == 0 && listing.untitled_headers <= 1
-        && (listing.untitled_headers == 1 || rows.is_empty());
+    // screen (the whole list before a query applied, or a list still loading).
+    let shows_search = listing.titled_headers == 0 && listing.untitled_headers == 1;
     let right_list = if query.is_empty() { listing.untitled_headers == 0 } else { shows_search };
     if !right_list {
         return Err(KaxError::blocked("friend_search_not_observed"));
     }
     // And it must still be that list: same query, same rows (count, row elements, and the facts
-    // of the first and last rows read).
+    // of every row read).
     let query_now = match &field {
         Some(f) => ui.field_value(f).ok(),
         None => ui.search_fields()?.is_empty().then(String::new),
@@ -1162,15 +1226,7 @@ fn list_friends_steps<U: FriendChatUi>(
     if query_now.as_deref() != Some(query) || !same_rows(ui, count, &rows, &seen)? {
         return Err(KaxError::blocked("friend_list_changed_during_read"));
     }
-    if !query.is_empty()
-        && listing.search_count.is_none()
-        && listing.person_rows == 0
-        && listing.other_rows.is_empty()
-    {
-        // A search without results shows its header without a count (KakaoTalk Mac 26.x), or
-        // no rows at all.
-        listing.search_count = Some(0);
-    }
+    let search_count = listing.result_count();
 
     let truncated = listing.truncated || count > rows.len();
     let mut m = Map::new();
@@ -1183,22 +1239,19 @@ fn list_friends_steps<U: FriendChatUi>(
         m.insert("sections".to_string(), json!(listing.sections));
         m.insert("otherRows".to_string(), json!(listing.other_rows));
     } else {
-        m.insert("searchResultCount".to_string(), json!(listing.search_count));
+        m.insert("searchResultCount".to_string(), json!(search_count));
     }
     // Complete: every row read, each person row named, and a search's own count agrees.
     let complete = !truncated
         && listing.unreadable_rows.is_empty()
-        && (query.is_empty() || listing.search_count == Some(listing.person_rows as i64));
+        && (query.is_empty() || search_count == Some(listing.person_rows as i64));
     m.insert("complete".to_string(), json!(complete));
     m.insert("items".to_string(), Value::Array(listing.items));
     Ok(m)
 }
 
-/// Rows at each end of a listing whose facts are read again after the listing.
-const RECHECK_ROWS: usize = 20;
-
-/// The list still has `count` rows, the same row elements at the same places, and its first and
-/// last [`RECHECK_ROWS`] rows read (`seen`) read the same again.
+/// The list still has `count` rows, the same row elements at the same places, and every row read
+/// (`seen`) reads the same again (a row element can stay while its content is replaced).
 fn same_rows<U: FriendChatUi>(
     ui: &mut U,
     count: usize,
@@ -1212,8 +1265,7 @@ fn same_rows<U: FriendChatUi>(
     {
         return Ok(false);
     }
-    let n = seen.len();
-    for i in (0..n.min(RECHECK_ROWS)).chain(n.saturating_sub(RECHECK_ROWS).max(RECHECK_ROWS)..n) {
+    for i in 0..seen.len() {
         ui.budget()?;
         if ui.row_facts(&rows_now[i]) != seen[i] {
             return Ok(false);
@@ -1222,16 +1274,16 @@ fn same_rows<U: FriendChatUi>(
     Ok(true)
 }
 
-/// The search for the friend's name shows its complete results (see
-/// [`FriendListing::is_complete_search`]).
-fn search_results_complete<U: FriendChatUi>(ui: &mut U, rows: &[U::El]) -> Result<bool> {
+/// The listing of `rows` when they are a search's complete results (see
+/// [`FriendListing::is_complete_search`]), `None` otherwise.
+fn complete_search<U: FriendChatUi>(ui: &mut U, rows: &[U::El]) -> Result<Option<FriendListing>> {
     let mut listing = FriendListing::new(MAX_FRIEND_ROWS);
     for (i, row) in rows.iter().enumerate() {
         ui.budget()?;
         let facts = ui.row_facts(row);
         listing.push(i, facts);
     }
-    Ok(listing.is_complete_search())
+    Ok(listing.is_complete_search().then_some(listing))
 }
 
 /// The profile thumbnail of the friend named exactly `name`, as the Friends list shows it (macOS
@@ -1262,7 +1314,7 @@ fn friend_avatar_steps<U: FriendChatUi>(
     }
     // All results must be there (the header's count of people, every one named): a homonym
     // still loading must not leave one friend looking unique.
-    if !search_results_complete(ui, &rows)? {
+    if complete_search(ui, &rows)?.is_none() {
         return Err(KaxError::blocked("friend_search_incomplete"));
     }
     let cell = match select_friend_cell(ui, &rows, name) {
@@ -1272,12 +1324,30 @@ fn friend_avatar_steps<U: FriendChatUi>(
         other => other?,
     };
     let mut m = ui.capture_friend_avatar(&cell)?;
-    // The picture must be the one of the row chosen: same query, same unique friend, same cell,
-    // and still the complete results.
-    still_the_same_friend(ui, &field, &cell, name)?;
+    // The picture must be the one of the row chosen. Decided from one reading of the list taken
+    // after the capture: same query, still the complete results, exactly one friend named
+    // `name` in them, and that friend's row holds the same cell.
+    let changed = || KaxError::blocked("friend_list_changed");
+    if ui.field_value(&field)? != name {
+        return Err(changed());
+    }
     let rows_now = ui.friend_rows()?;
-    if !search_results_complete(ui, &rows_now)? {
-        return Err(KaxError::blocked("friend_list_changed"));
+    let listing = complete_search(ui, &rows_now)?.ok_or_else(changed)?;
+    let named: Vec<usize> = listing
+        .items
+        .iter()
+        .filter(|item| item["name"] == name)
+        .filter_map(|item| item["rowIndex"].as_u64())
+        .map(|i| i as usize)
+        .collect();
+    let [index] = named.as_slice() else {
+        return Err(changed());
+    };
+    let cells = ui.cells(&rows_now[*index]);
+    if !matches!(cells.as_slice(), [c] if ui.same(c, &cell))
+        || ui.display_names(&cell) != [name.to_string()]
+    {
+        return Err(changed());
     }
     m.insert("status".to_string(), json!("ok"));
     Ok(m)

@@ -59,6 +59,8 @@ struct ListApp {
     header_extra: usize,
     /// Rows (positions in the shown list) whose reads fail.
     unreliable: Vec<usize>,
+    /// A friend with this name joins the list when the avatar is captured.
+    homonym_on_capture: Option<&'static str>,
 }
 
 fn standard_entries() -> Vec<Entry> {
@@ -101,6 +103,7 @@ impl ListApp {
             swap_after_reads: None,
             header_extra: 0,
             unreliable: Vec::new(),
+            homonym_on_capture: None,
         }
     }
 
@@ -291,8 +294,9 @@ impl FriendChatUi for ListApp {
         }
         let El::Row(i) = row else { return FriendRowFacts::default() };
         if self.unreliable.contains(i) {
-            // A failed read: whatever was read before the failure, the row is unreliable.
-            return FriendRowFacts { level: Some(1), cells: 1, unreliable: true, ..FriendRowFacts::default() };
+            // A failed read after the level: whatever else was read, the row is unreliable.
+            let level = self.row_level(row);
+            return FriendRowFacts { level, cells: 1, unreliable: true, ..FriendRowFacts::default() };
         }
         let Some(entry) = self.entry(*i) else { return FriendRowFacts::default() };
         let mut f = FriendRowFacts { cells: 1, ..FriendRowFacts::default() };
@@ -333,6 +337,9 @@ impl FriendChatUi for ListApp {
             return Err(KaxError::blocked(reason));
         }
         self.captures += 1;
+        if let Some(name) = self.homonym_on_capture.take() {
+            self.entries.push(Entry::Person(Some(name), None));
+        }
         let El::Cell(i) = cell else { return Err(KaxError::blocked("friend_avatar_not_unique")) };
         let mut m = Map::new();
         m.insert("imageBase64".into(), json!(format!("png-of-row-{i}")));
@@ -669,4 +676,103 @@ fn an_avatar_is_not_captured_while_the_search_results_are_incomplete() {
     assert_eq!(out["reason"], "friend_search_incomplete");
     assert_eq!(app.captures, 0);
     assert_eq!(app.search, None);
+}
+
+// --- Regression tests for the second review ------------------------------------------------
+
+#[test]
+fn a_previous_querys_results_under_the_requested_query_are_never_reported() {
+    // The field already holds "강", but the list still shows the results for "mj".
+    let mut app = ListApp::new(standard_entries());
+    app.pane = Pane::Friends;
+    app.search = Some("강".into());
+    app.frozen = Some(Some("mj".into()));
+    let out = list_friends_flow(&mut app, "강", 100).unwrap();
+    assert_eq!(out["status"], "blocked", "{out:?}");
+    assert_eq!(out["reason"], "friend_search_not_observed");
+    assert_eq!(app.search.as_deref(), Some("강"));
+
+    // With the list showing "강"'s results, the same call lists them (seen arriving again).
+    app.frozen = None;
+    let out = list_friends_flow(&mut app, "강", 100).unwrap();
+    assert_eq!(out["status"], "ok", "{out:?}");
+    assert_eq!(names(&out), vec!["강수빈"]);
+    assert_eq!(out["complete"], true);
+    assert_eq!(app.search.as_deref(), Some("강"));
+}
+
+#[test]
+fn rows_swapped_in_the_middle_of_a_long_list_are_not_reported() {
+    let entries: Vec<Entry> = std::iter::once(Entry::Header("친구", Some("60")))
+        .chain((1..=60).map(|i| {
+            let n: &'static str = Box::leak(format!("f{i:02}").into_boxed_str());
+            Entry::Person(Some(n), None)
+        }))
+        .collect();
+    let mut app = ListApp::new(entries);
+    // Right after f30 (row 30) was read, f30 and f31 trade places: f30 would be listed twice.
+    app.swap_after_reads = Some((32, "f30", "f31"));
+    let out = list_friends_flow(&mut app, "", 100).unwrap();
+    assert_eq!(out["status"], "blocked", "{out:?}");
+    assert_eq!(out["reason"], "friend_list_changed_during_read");
+}
+
+#[test]
+fn an_avatar_is_not_returned_when_a_homonym_shows_up_during_the_capture() {
+    let mut app = ListApp::new(standard_entries());
+    app.homonym_on_capture = Some("강수빈");
+    let out = friend_avatar_flow(&mut app, "강수빈").unwrap();
+    assert_eq!(out["status"], "blocked", "{out:?}");
+    assert_eq!(out["reason"], "friend_list_changed");
+    assert!(out.get("imageBase64").is_none());
+}
+
+#[test]
+fn an_avatar_for_a_name_without_any_result_is_not_found_with_no_candidates() {
+    let mut app = ListApp::new(standard_entries());
+    let out = friend_avatar_flow(&mut app, "장미자").unwrap();
+    assert_eq!(out["reason"], "friend_not_found", "{out:?}");
+    assert_eq!(out["candidates"], json!([]));
+    assert_eq!(app.captures, 0);
+}
+
+#[test]
+fn friends_after_an_unreadable_header_have_no_section_and_no_self_flag() {
+    let mut app = ListApp::new(vec![
+        Entry::Header("내 기본프로필", None),
+        Entry::Person(Some("이현섭"), None),
+        Entry::Header("친구", Some("1")),
+        Entry::Person(Some("강수빈"), None),
+    ]);
+    app.unreliable = vec![2];
+    let out = list_friends_flow(&mut app, "", 100).unwrap();
+    assert_eq!(out["status"], "ok", "{out:?}");
+    assert_eq!(out["items"][0]["isSelf"], true);
+    let friend = &out["items"][1];
+    assert_eq!(friend["name"], "강수빈");
+    assert_eq!(friend["section"], Value::Null);
+    assert_eq!(friend["isSelf"], Value::Null);
+    assert_eq!(out["unreadableRows"], json!([2]));
+    assert_eq!(out["complete"], false);
+}
+
+#[test]
+fn the_scroll_comes_back_when_both_queries_list_the_same_friends() {
+    // "mj" and "MJ" list the same people: putting "mj" back changes nothing on screen unless it
+    // goes through the whole list, and only then is the original list seen back.
+    let mut app = ListApp::new(standard_entries());
+    app.pane = Pane::Friends;
+    app.search = Some("mj".into());
+    app.scroll = 0.6;
+    let out = list_friends_flow(&mut app, "MJ", 100).unwrap();
+    assert_eq!(out["status"], "ok", "{out:?}");
+    assert_eq!(app.search.as_deref(), Some("mj"));
+    assert_eq!(out["friendListScrollRestored"], true);
+    assert_eq!(app.scroll, 0.6);
+
+    // The same query as the field's: its scroll position stays too.
+    let out = list_friends_flow(&mut app, "mj", 100).unwrap();
+    assert_eq!(out["status"], "ok", "{out:?}");
+    assert_eq!(out["friendListScrollRestored"], true);
+    assert_eq!(app.scroll, 0.6);
 }
