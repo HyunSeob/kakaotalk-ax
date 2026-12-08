@@ -1,74 +1,231 @@
 # 카카오톡 네이티브 헬퍼 API (`kax`)
 
-전체 API는 아래 18개 AX 도구다.
-단일 네이티브 바이너리 `kax`가 macOS에서는 Accessibility(AX)·ScreenCaptureKit·Vision OCR을, Windows에서는 Win32·클립보드·WinRT OCR을 직접 호출한다.
+단일 네이티브 바이너리 `kax`가 제공하는 **18개 AX 도구**의 전체 스펙, 옵션, 반환 필드, 오류(`reason`) 코드 레퍼런스입니다.
+macOS에서는 Accessibility(AX)·ScreenCaptureKit·Vision OCR을, Windows에서는 Win32·클립보드·WinRT OCR을 직접 호출합니다.
 
-| `kax ax-call` 메서드 | MCP 도구 (`kax mcp`) |
-|---|---|
-| `windows` | `kakaotalk_ax_windows` |
-| `rooms` (`query=""`, `scroll=false`, `limit=300`, `folder=null`) | `kakaotalk_ax_rooms` |
-| `folders` | `kakaotalk_ax_folders` |
-| `search_rooms` (`query`) | `kakaotalk_ax_search_rooms` |
-| `open_room` (`window_title`, `require_self=false`) | `kakaotalk_ax_open` |
-| `open_friend_chat` (`friend_name`) | `kakaotalk_ax_open_friend` |
-| `friends` (`query=""`, `limit=100`) | `kakaotalk_ax_friends` |
-| `friend_avatar` (`friend_name`, `output_path=null`) | `kakaotalk_ax_friend_avatar` |
-| `close_room` (`window_title`) | `kakaotalk_ax_close` |
-| `members` (`window_title`, `limit=1000`) | `kakaotalk_ax_members` |
-| `read_messages` (`window_title`, `limit=50`, `offset=0`, `snapshot_id=""`) | `kakaotalk_ax_read` |
-| `read_attachment` (`window_title`, `row_index`, `snapshot_id`, `output_path=null`, `ocr=false`) | `kakaotalk_ax_read_attachment` |
-| `read_many` (`window_titles`, `limit=50`, `open_if_needed=true`, `close_after=false`, `max_workers=3`) | `kakaotalk_ax_read_many` |
-| `load_more` (`window_title`, `pages=1`) | `kakaotalk_ax_load_more` |
-| `search_messages` (`window_title`, `query`, `limit=100`, `load_pages=0`, `case_sensitive=false`, `use_app_search=true`, `max_steps=10`, `context_rows=2`) | `kakaotalk_ax_search` |
-| `close_search` (`window_title`) | `kakaotalk_ax_close_search` |
-| `send_message` (`window_title`, `text`, `operation_id`, `wait_seconds=3`, `require_self=false`) | `kakaotalk_ax_send` |
-| `send_result` (`operation_id`, `wait_seconds=0`) | `kakaotalk_ax_send_result` |
+---
 
-CLI는 macOS·Windows 모두 `kax ax-call METHOD --args-file FILE` 형태를 사용한다.
-인수 파일은 위 키의 UTF-8 JSON 객체이며 `windows`/`rooms`는 생략할 수 있다.
+## 1. 호출 방식
+
+- **MCP 서버**: `kax mcp`로 stdio 서버를 실행해 `kakaotalk_ax_*` 도구를 호출합니다.
+- **CLI**: macOS·Windows 모두 아래 형식을 사용합니다. 인수 파일은 UTF-8 JSON 객체이며 인수가 필요 없는 메서드(`windows`, `rooms`, `folders`, `friends`)는 `--args-file`을 생략할 수 있습니다.
+
+```bash
+kax ax-call METHOD --args-file /absolute/path/arguments.json
+```
 
 일괄 조회 인수 예시:
 
 ```json
-{"window_titles":["방 A","방 B"],"limit":50,"close_after":true}
+{"window_titles": ["방 A", "방 B"], "limit": 50, "close_after": true}
 ```
 
-`read_many`는 일부 방이 실패해도 `items`에 방별 결과를 보존한다. `partial`이면 `reason`을 확인한다.
-`close_after`는 그 호출이 새로 연 창에만 적용한다. 원래 열린 창과 작성 중인 초안은 보존한다. Windows는 `parallel=false`로 응답한다.
+---
 
-`rooms`/`search_rooms`의 `items`는 현재 보이는 방이다. macOS AX 테이블의 행 수는 `reportedRowCount`다. Windows는 이 값을 `null`로 반환한다.
+## 2. 메서드·MCP 도구 전체 목록
 
-macOS `folders`는 채팅 목록 위 "채팅방 폴더" 목록에서 `{name, index, unread, selected}`를 읽는다. `rooms(folder=이름)`은 폴더 목록의 `AXSelectedChildren`으로 그 폴더를 고르고(마우스 없음) 방 목록을 읽은 뒤(`scroll`과 함께 사용 가능) 원래 폴더로 되돌린다. 결과에 `folder`(`name`·`index`·`unread`), `folderChanged`, `folderRestored`가 붙는다. 방 검색어가 있으면 `room_search_active`, 이름이 없으면 `folder_not_found`, 같은 이름이 여럿이면 `room_folder_name_ambiguous`. `rooms` 항목에는 `unread`·`memberCount`·`lastMessageTime`·`muted`·`pinned`가 있다.
+| 분류 | `kax ax-call` 메서드 및 인자 | MCP 도구 (`kax mcp`) | 플랫폼 |
+|---|---|---|---|
+| 창·방 | `windows` | `kakaotalk_ax_windows` | 공통 |
+| 창·방 | `rooms` (`query=""`, `scroll=false`, `limit=300`, `folder=null`) | `kakaotalk_ax_rooms` | 공통 (`scroll`·`folder`: macOS) |
+| 창·방 | `folders` | `kakaotalk_ax_folders` | macOS |
+| 창·방 | `search_rooms` (`query`) | `kakaotalk_ax_search_rooms` | 공통 |
+| 창·방 | `open_room` (`window_title`, `require_self=false`) | `kakaotalk_ax_open` | 공통 |
+| 창·방 | `close_room` (`window_title`, `dismiss_modal=null`) | `kakaotalk_ax_close` | 공통 (`dismiss_modal`: macOS) |
+| 창·방 | `members` (`window_title`, `limit=1000`) | `kakaotalk_ax_members` | macOS |
+| 친구 | `friends` (`query=""`, `limit=100`) | `kakaotalk_ax_friends` | macOS |
+| 친구 | `open_friend_chat` (`friend_name`) | `kakaotalk_ax_open_friend` | macOS |
+| 친구 | `friend_avatar` (`friend_name`, `output_path=null`) | `kakaotalk_ax_friend_avatar` | macOS |
+| 읽기·검색 | `read_messages` (`window_title`, `limit=50`, `offset=0`, `snapshot_id=""`, `from="newest"`) | `kakaotalk_ax_read` | 공통 (`from="oldest"`: macOS) |
+| 읽기·검색 | `read_many` (`window_titles`, `limit=50`, `open_if_needed=true`, `close_after=false`, `max_workers=3`) | `kakaotalk_ax_read_many` | 공통 (Windows 순차) |
+| 읽기·검색 | `load_more` (`window_title`, `pages=1`, `include_items=false`, `read_after=true`, `until_date=null`) | `kakaotalk_ax_load_more` | 공통 (`read_after`·`until_date`: macOS) |
+| 읽기·검색 | `read_attachment` (`window_title`, `row_index`, `snapshot_id`, `output_path=null`, `ocr=false`) | `kakaotalk_ax_read_attachment` | 공통 |
+| 읽기·검색 | `search_messages` (`window_title`, `query`, `limit=100`, `load_pages=0`, `case_sensitive=false`, `use_app_search=true`, `max_steps=10`, `context_rows=2`) | `kakaotalk_ax_search` | 공통 |
+| 읽기·검색 | `close_search` (`window_title`) | `kakaotalk_ax_close_search` | 공통 |
+| 전송 | `send_message` (`window_title`, `text`, `operation_id`, `wait_seconds=3`, `require_self=false`) | `kakaotalk_ax_send` | 공통 |
+| 전송 | `send_result` (`operation_id`, `wait_seconds=0`) | `kakaotalk_ax_send_result` | 공통 |
 
-macOS에서 입력창(composer)이 없는 단방향 채널 창(알림톡 등)은 대화 표가 하나면 읽을 수 있다(`windows`의 `hasComposer=false`). `close_room`은 입력창이 0개면 초안 검사 없이 닫고, 2개 이상이면 `chat_composer_not_unique`로 막는다. 대화 표가 없으면 `channel_window_unreadable`, 전송은 `chat_composer_unavailable`이다. `open_room`이 쓸 수 없는 창을 열었으면 `windowOpened=true`를 돌려주고, `read_many`는 그런 창을 항상 다시 닫는다. 메인 창은 계속 `main_window_is_not_a_chat`이다.
+---
 
-macOS `members(window_title, limit=N)`은 열린 단체방 창의 `대화상대 N명` 버튼으로 목록 팝오버를 열고, 최대 N명(1~3000)을 읽은 뒤 `AXCancel`로 닫는다. 사용자가 이미 열어 둔 목록은 읽기만 하고 닫지 않는다(`listWasOpen`). 항목은 `name`·`rowIndex`·`isSelf`(`badge me`)·`role`(`badge openchat king`→`owner`, `badge openchat staff`→`staff`)·`badges`다. `memberCount`는 버튼의 숫자이고, `complete=true`는 그만큼 모두 읽었다는 뜻이다. `stopReason`은 `complete`·`limit`·`member_row_stalled`·`tool_call_time_limit`이고, 읽지 못한 행 수는 `skippedRows`다. 목록 행 자체를 읽지 못하면 `member_rows_unavailable`이다. 버튼이 없으면(1:1방·나와의 채팅) `member_list_unavailable`, Windows는 `member_list_unsupported`.
+## 3. 창·채팅방 탐색 및 열기/닫기
 
-macOS `rooms(scroll=true, limit=N)`은 채팅 목록을 맨 위부터 스크롤하며 `rowIndex` 기준으로 최대 N개(1~1000)를 모으고 원래 스크롤 위치로 되돌린다(`scope=scrolled_room_list`). `stopReason`은 `complete`·`limit`·`end_of_list`·`no_new_rows`·`user_scrolled`·`tool_call_time_limit` 중 하나이고, `historyComplete=true`는 `reportedRowCount`개를 모두 읽었고 도중에 목록이 바뀌지 않았다(`listChanged=false`)는 뜻이다. 사용자가 도중에 목록을 스크롤하면 멈추고 위치를 되돌리지 않는다(`userScrolled=true`). Windows는 `room_list_scroll_unsupported`로 막는다.
-macOS에서 `require_self=true`는 본인 배지가 있는 방을 목록에서 열어 실제 채팅 창을 확인한다. 목록에서 숨긴 자기 방은 친구 탭의 ‘내 기본프로필 → 나와의 채팅’으로 확인한다. 전송 직전에도 같은 창인지 검사한다.
-macOS `open_friend_chat(friend_name)`은 친구 목록에서 1:1 대화창을 연다. 채팅 목록에 방이 없는 친구에게 처음 보낼 때 `open_room`/`send_message`가 `room_not_in_exposed_list`로 멈추면 이 메서드로 창을 연 뒤 반환된 `windowTitle`로 `send_message`를 호출한다(두 단계로 나눠 전송 대상은 기존처럼 정확한 창 제목으로만 정한다). 친구 탭 검색창에 이름을 넣고(키 입력 없이 `AXSelectedText`) `Display Name`이 정확히 같은 친구가 하나일 때만 셀의 `AXShowMenu` → "채팅하기"를 누른다. 없으면 `friend_not_found`(본인은 친구 검색에 나오지 않음, 나와의 채팅은 `require_self=true`. 앱 검색이 그 이름으로 찾은 친구 이름을 `candidates`(최대 20개, 더 있으면 `candidatesTruncated`)로 붙인다), 동명이인 `friend_name_ambiguous`, 목록 구조를 모르면 `friend_list_layout_unknown`, 이름을 못 읽은 행이 있으면 `friend_row_unreadable`(행 목록을 못 읽으면 `friend_rows_unavailable`), 검색 결과 갱신을 3초 안에 확인하지 못하거나 검색 전 목록을 읽지 못하면 `friend_search_not_observed`(이전 검색어와 결과가 같아 목록이 그대로면 빈 검색어를 한 번 거쳐 갱신을 확인한다), 원래 검색어를 못 읽으면 `search_value_unavailable`, 검색창 상태를 판별할 헤더를 다 읽지 못하면 `search_field_state_unreadable`(아무것도 바꾸지 않음), 시작 탭을 모르면 `pane_unknown`(아무것도 바꾸지 않음)이다. 메인 창 초점을 먼저 잡고 친구를 고르며, 누르기 직전 검색어·유일한 일치 행·셀을 다시 대조해 다르면 `friend_list_changed`. 메뉴 항목이 없으면 `friend_chat_menu_item_not_unique`, 앱이 거부하면 `ax_action_failed`이고, 연 메뉴는 항상 닫는다(`menuClosed`). 창 목록·초점은 메뉴를 열기 전과 누르기 직전에 다시 확인해 그사이 창이 생기거나 사라지면 `windows_changed_before_press`(창 목록을 읽지 못하면 `windows_unavailable`), 초점이 메인 창이 아니면 `main_window_focus_not_observed`이다. 초점은 `AXFocusedWindow`만 증거로 쓴다. 누른 뒤 새로 열려 초점을 받은 창 하나(또는 앱이 초점을 옮긴 기존 창)만 인정한다. 새 창이 초점을 받지 않으면 `opened_window_not_focused`, 제목이 다르면 `friend_chat_title_mismatch`(둘 다 `openedWindowTitle`, `windowOpened`), 같은 제목 창이 둘 이상이거나 유일한 일치 창이 연 창과 다르면 `target_room_window_ambiguous`, 창 제목을 읽지 못하면 `window_title_unavailable`이다. 복원 뒤 반환 직전에 그 창이 여전히 같은 제목의 유일한 창인지(`opened_window_changed`), 다시 초점을 받았는지(`opened_window_focus_not_observed`) 확인한다. 성공 결과는 `windowTitle`·`alreadyOpen`·`verifiedVia: "friends_chat_menu"`. 성공·실패 모두 친구 검색창(`friendSearchWasOpen`·`friendSearchRestored`, 되돌린 검색어의 결과 표시를 확인하지 못하면 `friendListRefreshObserved: false`)과 시작 탭(`startedPane`·`paneRestored`, 탭을 바꾼 경우만)을 되돌린다. 메시지는 보내지 않는다. 친구 확인은 열린 창에만 유효하다. `send_message`는 제목으로 창을 다시 찾으므로 그사이 창이 닫히면 같은 이름의 단체방이 열릴 수 있다. 연 직후 보내고 창을 닫지 않는다. Windows는 `open_friend_chat_unsupported`.
+### `windows` / 단방향 채널 창 (macOS)
+- 현재 열린 대화창의 원문 제목과 읽기 가능 여부를 조회합니다. 창을 열거나 올리지 않으며 초안·본문을 읽지 않습니다.
+- 알림톡·비즈니스 채널처럼 입력창(composer)이 없는 단방향 채널 창도 대화 표가 정확히 하나이면 `readable: true`, `hasComposer: false`로 `open_room`·`read_messages`·`close_room`을 지원합니다(`composerCount` 함께 반환).
+- `open_room`은 일반 채팅방이 그려지는 도중을 오인하지 않도록 입력창 없는 상태가 0.5초 유지될 때만 `hasComposer: false`로 인정합니다.
+- `close_room`은 입력창이 0개이고 대화 표가 정확히 하나이면 초안 검사 없이 닫습니다(`hadComposer: false`). 이름표를 모르는 입력칸에 글이 있으면 `existing_draft_preserved`, 입력창이 2개 이상이면 `chat_composer_not_unique`로 차단합니다.
+- 대화 표도 없는 창은 `channel_window_unreadable`, 단방향 창 전송은 `chat_composer_unavailable`, 메인 창은 `main_window_is_not_a_chat`입니다.
+- `open_room`이 창을 열었지만 쓸 수 없는 창이면 `windowOpened: true`를 반환하며, `read_many`는 `close_after`와 무관하게 그 창을 다시 닫습니다.
 
-macOS `friends(query="", limit=100)`는 친구 탭 목록을 읽기만 한다(누르는 것 없음). `query`가 있으면 친구 탭 검색창에 넣어(`open_friend_chat`과 같은 방식) 앱의 검색 결과를 그대로 돌려준다. 앱 검색은 부분 일치·대소문자 무시이고 본인 프로필은 나오지 않는다(예: `mj`·`MJ` → `* mj *`). 빈 `query`는 전체 목록이다. 열린 검색어가 있으면 잠시 비웠다가 되돌린다. 화면 밖 행도 AX로 읽히므로 스크롤하지 않는다(친구 300명 약 6초). 항목은 `{rowIndex, name, statusMessage, section, isSelf}`. `rowIndex`는 그 목록 안의 행 번호이고, 다른 호출에 넘길 값은 `name`이다(원문 그대로 `open_friend_chat`·`friend_avatar`에 넘긴다). 전체 목록에서는 `sections`(`{rowIndex, title, count}`: 내 기본프로필·업데이트한 친구·생일인 친구·즐겨찾기·채널·친구 등과 머리글의 수)와 친구가 아닌 행 `otherRows`(`kind`: 생일·채널 요약 `summary`, 업데이트한 친구 띠 `nested_list`, `unknown`)를 따로 준다. 내 기본프로필 섹션의 행은 `isSelf: true`, 즐겨찾기 친구는 즐겨찾기와 친구 섹션에 두 번 나온다. 검색에서는 결과 머리글의 수를 `searchResultCount`로 준다. 이름을 읽지 못한 행은 항목에서 빼고 `unreadableRows`(행 번호)에 넣는다(행의 자식·동작·라벨 읽기가 실패한 행도 요약 행으로 보지 않고 여기에 넣는다). `truncated=true`는 `limit`(1~1000) 또는 내부 상한 5000행에서 멈췄다는 뜻이고, `complete=true`는 모든 행을 읽었고 이름 못 읽은 행이 없으며 검색 수와 맞는다는 뜻이다. 결과가 없는 검색은 개수 없는 검색 머리글 한 행만 보이며 `searchResultCount: 0`(머리글조차 없는 목록은 아직 불러오는 중으로 보고 `friend_search_not_observed`). 섹션 머리글(또는 행 수준)을 읽지 못하면 다음 머리글까지의 항목은 `section`·`isSelf`가 `null`이다. 검색어를 바꿀 때는 `open_friend_chat`처럼 처음 20행의 이름으로 결과가 바뀐 것을 확인하므로, 그 안에 이름을 못 읽는 행이 있으면 이전 결과와 구별하지 못해 `friend_search_not_observed`로 멈춘다(바꾸지 않은 전체 목록은 그런 행을 `unreadableRows`로 두고 나머지를 돌려준다). 사람 행이 있는데 이름을 하나도 못 읽으면 `friend_list_layout_unknown`. 읽은 목록이 요청과 다른 종류면(검색인데 제목 있는 섹션이 보이거나 머리글이 둘 이상, 전체 목록인데 검색 머리글이 보임) 이전 목록이 남은 것이므로 `friend_search_not_observed`. 검색창에 이미 같은 검색어가 있어도 지금 목록이 그 결과인지는 알 수 없으므로, 빈 검색어(전체 목록)를 거쳐 다시 넣고 결과가 들어오는 것을 확인한다(몇 초 더 걸린다). 다 읽은 뒤 검색어·행 수·행 요소·읽은 모든 행의 내용을 다시 대조해 다르면 `friend_list_changed_during_read`. 끝나면 검색창(`friendSearchWasOpen`·`friendSearchRestored`)과 시작 탭(`startedPane`·`paneRestored`)을 되돌린다. 검색어를 바꿨으면 원래 목록(검색 전의 행 수와 처음 20행)이 다시 보인 뒤에만 스크롤 위치를 되돌리고(원래 검색어의 결과가 이번 결과와 같아 화면이 바뀌지 않으면 되돌릴 때도 빈 검색어를 거친다), 확인하지 못하면 `friendListScrollRestored: false`(`open_friend_chat`도 같음). 호출 한도는 50초다(행마다 약 20ms). Windows는 `friends_unsupported`.
+### `rooms` · `folders` · `search_rooms`
+- **기본 동작**: 현재 보이는 방 목록을 반환합니다. macOS는 AX 테이블 행 수 `reportedRowCount`를, Windows는 `null`을 반환합니다.
+- **macOS 방 종류 접두어**: 목록 이름에는 `오픈채팅, `·`팀채팅, `·`나와의 채팅, `이 붙지만 창 제목에는 없습니다. 항목은 원문 `name`과 접두어를 뗀 `windowTitle`, `roomType`(`open_chat`·`team_chat`·`self_chat`·`null`), 그리고 행에 표시된 `unread`·`memberCount`·`lastMessageTime`·`muted`·`pinned`를 포함합니다(해석할 수 없으면 `null`).
+  - `나와의 채팅, ` 접두어가 있고 인원 수가 없는 행을 `isSelf: true`로 표시합니다(같은 이름의 단체방은 인원 수가 있어 제외). 이는 목록 표시 기준 참고값이며, 실제 본인 방 검증은 `require_self=true`로 창 제목까지 확인합니다.
+- **macOS 스크롤 수집 (`rooms(scroll=true, limit=300)`)**: 채팅 목록을 맨 위부터 한 페이지씩 스크롤하며 `rowIndex` 기준으로 최대 `limit`개(1~1000)를 수집하고 원래 위치로 되돌립니다(`scope: "scrolled_room_list"`).
+  - 화면 밖 행을 스크롤 없이 읽으면 행마다 AX 요청이 수 ms 걸려 느립니다(방 695개 기준 약 20초 vs 스크롤 약 6초).
+  - `stopReason`: `complete` · `limit` · `end_of_list` · `no_new_rows` · `user_scrolled` · `tool_call_time_limit`.
+  - `historyComplete: true`는 `reportedRowCount`개를 모두 읽었고 도중에 새 메시지 등으로 목록이 바뀌지 않았다(`listChanged: false`)는 뜻입니다.
+  - 도중에 사용자가 스크롤하면 중단하고 위치를 되돌리지 않습니다(`userScrolled: true`, `scrollRestored: false`).
+  - Windows는 `room_list_scroll_unsupported`.
+- **macOS 채팅방 폴더 (`folders`, `rooms(folder=...)`)**:
+  - `folders`는 채팅 목록 상단 폴더의 `{name, index, unread, selected}`를 반환합니다.
+  - `rooms(folder="안읽음")`은 `AXSelectedChildren`으로 폴더를 전환해 목록이 실제로 바뀐 것을 확인한 뒤 읽고(`scroll` 병행 가능), 실패하더라도 원래 폴더와 스크롤 위치로 되돌립니다(복원 최대 3초, 호출 한도를 소폭 초과할 수 있음). 결과에 `folder`·`folderChanged`·`folderRestored`가 포함됩니다.
+  - 안 읽은 방을 골라 읽을 때는 `rooms(folder="안읽음")` 후 `read_many`를 사용합니다(방을 열면 읽음 처리됨).
+  - 오류: `room_search_active`(방 검색어 입력 중), `folder_not_found`, `room_folder_name_ambiguous`, `room_folder_selection_unknown`(현재 폴더 판별 불가 시 변경 없음), `room_folder_reload_not_observed`, Windows는 `folder_unsupported`.
+- **macOS 방 검색 바 (`search_rooms`)**:
+  - `rooms`·`search_rooms`의 `searchOpen`이 검색 바 열림 여부를 알립니다. `search_rooms(query="")`는 검색어를 지우고 헤더 토글로 검색 바를 닫습니다(이미 닫혀 있으면 유지).
+  - `open_room`(및 내부 호출하는 `read_many`·`search_messages`)이 방 검색을 사용한 뒤에는 원래 열림 상태와 검색어로 복원합니다(`roomSearchWasOpen`, `roomSearchRestored`는 열림 상태와 검색어가 모두 같을 때 `true`).
+  - 방 검색 결과가 화면에 보이는 행보다 많으면(예: 이름 없는 단체방 `A, B`) 결과 목록을 끝까지 스크롤해 정확히 일치하는 방이 하나일 때만 그 행을 보이게 하여 열고 스크롤을 되돌립니다(`roomSearchScroll`에 읽은 수와 연 행 번호 기록).
+  - 오류: `target_room_name_ambiguous`(동명 2개 이상), `room_search_results_incomplete`, `room_list_moved_by_user`(대기 중 사용자 스크롤; 현재 위치나 이동 위치를 못 읽은 경우 되돌리지 않고 `roomRowScrollRestored: false`).
+- **Windows 목록 탐색**: `PrintWindow` + 한국어 내장 OCR로 방 이름·미리보기를 읽습니다. 각 항목은 `rowIndex`, `textExact: false`, `source: "windows_ocr"`, 빨간 배지 픽셀 기반 `unread`·`isSelf`를 제공합니다. 방을 열지 않으므로 읽음(`1`) 처리가 발생하지 않습니다.
 
-macOS `friend_avatar(friend_name, output_path=null)`은 이름이 정확히 같은 친구의 프로필 썸네일을 PNG(`imagePath`)로 준다. 사용자가 사진을 보고 사람을 확인하도록 보여 주는 참고 자료이며, 사진이 맞는 사람이라는 증거는 아니다(썸네일 로딩 완료를 AX로 알 수 없다). `open_friend_chat`처럼 친구 검색으로 그 친구 행 하나를 고르되(`friend_not_found`+`candidates`, `friend_name_ambiguous` 등 같은 이유 코드), 검색 머리글의 수와 이름을 읽은 사람 행 수가 캡처 전후 모두 같아야 한다(`friend_search_incomplete`, 캡처 뒤 다르면 `friend_list_changed`). 결과가 없는 검색은 `friend_not_found`와 빈 `candidates`. 메인 창에 팝오버·메뉴·시트가 떠 있으면 `friend_avatar_obscured`, 메인 창의 역할·자식을 다 읽지 못해 가림 여부를 확인할 수 없으면 `friend_avatar_overlay_unknown`. 메인 창을 ScreenCaptureKit으로 캡처해 행의 썸네일(`프로필` 버튼 영역, 화면에서 40pt)을 자른다. 썸네일이 로딩 중일 수 있어 0.25초 간격 두 캡처가 같을 때 쓴다(`friend_avatar_not_stable`). 캡처 뒤 한 번 읽은 목록으로 같은 검색어, 완전한 결과, 그 이름이 하나뿐인지, 그 행이 같은 셀인지 확인한다(`friend_list_changed`, 썸네일 위치가 바뀌면 `friend_avatar_changed_during_capture`). 썸네일이 목록 화면 밖이면 `friend_avatar_not_visible`, 화면 기록 권한이 없으면 `screen_recording_permission_required`. 결과는 `imageSource: friends_list_thumbnail_crop`, `originalImage: false`, `pointSize`, `width`·`height`(포인트의 2배 픽셀로 저장하므로 1배율 디스플레이에서는 40px를 키운 것). 프로필 팝업(컨텍스트 메뉴 "프로필 보기")은 쓰지 않는다. 팝업 사진도 60pt뿐이고 메인 창에 팝오버가 생기며 1:1 채팅·통화·즐겨찾기 버튼이 함께 있어서다. Windows는 `friend_avatar_unsupported`.
-Windows `rooms`와 `search_rooms`는 `PrintWindow`와 한국어 내장 OCR로 방 이름과 미리보기를 읽는다. 각 항목은 `rowIndex`, `textExact=false`, `source=windows_ocr`, 픽셀 기반 `unread`·`isSelf`를 제공한다.
-`require_self=true`는 공식 앱 내 프로필의 ‘나와의 채팅’ 동작으로 확인하며, Windows에서 본인 프로필명을 모를 때는 `open_room("나와의 채팅", require_self=true)`로 열어 실제 원문 `windowTitle`을 반환받을 수 있다(`send_message`는 항상 정확한 원문 제목만 허용).
+### `open_room` · `close_room`
+- **이름·종류 매칭 (macOS)**:
+  - `open_room`은 접두어가 붙은 이름(`"팀채팅, A"`)과 뗀 이름(`"A"`)을 모두 받습니다.
+  - 접두어를 뗀 이름이 정확히 같은 방이 둘 이상이면 `target_room_name_ambiguous`로 중단합니다(내 이름과 같은 친구가 있는 경우도 포함).
+  - 요청에 방 종류를 명시했는데 해당 종류의 방이 없으면 `room_type_mismatch`입니다.
+  - 창 제목에는 종류가 없으므로, 다른 종류의 같은 이름 방이 목록에 있고 그 이름의 창이 이미 열려 있으면 `target_room_window_ambiguous`로 차단합니다.
+- **본인 채팅방 (`require_self=true`)**:
+  - macOS는 본인 배지/창 제목으로 확인하며, 채팅 목록에서 숨긴 자기 방은 친구 탭의 `내 기본프로필 → 나와의 채팅`으로 확인합니다. 전송 직전에도 같은 창인지 재확인합니다.
+  - Windows에서 본인 프로필명을 모를 때는 `open_room("나와의 채팅", require_self=true)`로 열어 반환된 원문 `windowTitle`을 사용합니다(`send_message`는 항상 정확한 원문 제목만 허용).
+- **안내 시트·대화상자 처리 (macOS)**:
+  - 대화창에 안내 시트/대화상자(예: `"채팅방이 없습니다."`)가 떠 있으면 모든 도구가 `modal_dialog_present`로 멈추며, 창에 직접 붙은 시트면 읽기 전용으로 `modal: {texts, buttons, dismissible}`을 반환합니다(도구가 문구를 판단해 임의로 누르지 않음). 창 자식 조회 실패 시 `texts`/`buttons`가 비고 `dismissible: false`입니다.
+  - 해제하려면 내용을 확인한 뒤 `close_room(window_title, dismiss_modal="<버튼 라벨>")`로 정확한 버튼 라벨을 전달합니다.
+  - `dismissible: true`(시트 1개·버튼 1개·입력 요소 없음·모든 조회 성공)이고 라벨이 일치할 때만 창을 검사 → 누르기 직전 시트 재조회(동일 시트 확인) → 버튼 누름 → 직계 시트 0개 확인 → 창 닫기(`modalDismissed: true`)를 수행합니다.
+  - 시트가 없는데 `dismiss_modal`을 넘기면 평소처럼 닫고 `modalDismissed: false`, 버튼을 눌러 창이 스스로 닫히면 `alreadyClosed: true`·`modalDismissed: true`입니다.
+  - `read_many(close_after=true)`는 시트를 누르지 않고 `windowLeftOpen: true`와 `modal`을 반환합니다.
+  - 오류: `modal_not_dismissible`, `modal_label_mismatch`, `modal_changed_before_press`(`modal`이 없으면 시트가 스스로 사라진 것이므로 다시 `close_room`), `modal_dismiss_not_confirmed`, `closed_window_not_observed`(시트는 사라졌으므로 다시 `close_room`), Windows는 `dismiss_modal_unsupported`.
 
-조회 한도 `limit`은 1~500행이다. 한 번 수집하는 최대 범위는 1000행이다. 페이지는 `nextOffset`/`snapshotId`를 다음 호출의 `offset`/`snapshot_id`로 전달한다. `snapshot_changed`면 첫 페이지부터 다시 읽는다.
-macOS `read` 항목의 메시지 정보: `sender`는 그 행에 보이는 이름(남이 묶음을 시작한 행에만 있음)이다. 이름 없는 행은 앞뒤 맥락으로 판정한다. 묶음이 끝난 행(시각 있음)·날짜 구분선·시스템 알림 바로 뒤의 이름 없는 행은 말풍선이 오른쪽에 붙었는지(`AXFrame`)를 확인해 `isSelf: true`(`senderSource: self_layout`)로 보고, 앞 행에 시각이 없으면 앞 행의 보낸 사람을 이어받는다(`groupSender`, `senderSource: inherited`). 오른쪽에 붙지 않은 이름 없는 행은 남의 메시지지만 누가 보냈는지 모르므로 `groupSender: null`, `senderSource: not_own_layout`이다. 위치를 읽지 못하거나 맥락이 없으면 `null`이다. `groupTimeText`는 묶음 끝 행의 시각, `date`(ISO)·`dateText`는 위쪽 가장 가까운 날짜 구분선(`kind: date_separator`)에서 온다. `unreadCount`는 "안읽음 N", `edited`는 "수정됨" 표시, `truncated`는 카카오톡이 500자(UTF-16 단위)에서 잘라 보여 준 메시지다. 파일은 `kind: file`과 `file.name`·`size`·`expiresAt`, 가운데 정렬된 알림은 `kind: system`과 `systemType`(`join`·`leave`·`kick`·`invite`·`role`·`hidden`·`deleted`·`notice`)·`target`이다. `search_messages`(최대 5000행) 경로는 위치를 읽지 않아 `isSelf`가 `null`일 수 있다. `systemType`은 가운데 정렬로 확인한 행의 문구로 추정한 값이다. 이름 칸(프로필 다음 글자)과 파일 이름은 그대로만 쓰고 시각·`수정됨`·`안읽음` 판정에 넣지 않는다. 응답의 `textMessageCount`·`unclassifiedRowCount`·`attachmentRowCount`는 항목의 `kind`(`system`·`file`·`date_separator`)가 아니라 이전 버전과 같은 분류로 센다(예: 시스템 알림은 텍스트, 날짜 구분선은 미분류. 이전 버전 전송 저널 호환).
-`load_more`는 기본으로 요약(`steps`의 행 수, `after`의 `snapshotId`·`total`·`oldestDate`·`newestDate`·`rowsTruncated`·`truncatedBefore`, `warning`, `itemsIncluded=false`)만 돌려준다. 본문은 `read(window_title, limit, offset, snapshot_id)`로 나눠 읽고, `include_items=true`면 예전 형식(`steps` 전체와 `after.items`)이다. macOS `read(from="oldest", offset, limit)`는 가장 오래된 행부터 센 위치로 1000행 제한 없이 나눠 읽고, 더 오래된 행이 불러와져 위치가 바뀌면 `snapshot_changed`, 읽는 도중 바뀌면 `transcript_changed_during_read`다(`coverage.scope: rows_from_oldest_loaded`, `historyComplete=false`, 페이지 날짜를 찾은 방법 `coverage.dateSearch`, `exposedOldestDate`는 첫 페이지만, 개수는 페이지 안 기준, Windows는 `read_from_oldest_unsupported`). 두 번째 페이지부터는 첫 페이지의 `snapshotId`가 필요하다. 이 `snapshotId`는 `read_attachment`에 쓸 수 없다(첨부는 기본 `read`의 `snapshotId`로). macOS `load_more(read_after=false)`는 마지막 최신 1000행 읽기를 건너뛰고 요약(`steps`의 행 수, `loadStopReason`, `exposedOldestDate`, `readAfter=false`, `after` 없음, `snapshotId: null`)만 준다. `until_date=YYYY-MM-DD`는 맨 위 날짜 구분선(맨 위 6행, 없으면 처음 120행까지)이 그 날짜 이하이면 멈춘다(`loadStopReason: until_date`, 처음이라는 주장 아님). `include_items=true`와 `read_after=false`는 함께 쓸 수 없다. 단계마다 맨 위 행이 바뀌거나 5행 이상 늘어야 불러온 것으로 보고, 못 불러온 단계에서 `no_new_rows`로 멈춘다(일시적일 수 있음, `loadProbe: first_rows`; 맨 위 행을 못 읽으면 `step_row_counts`)(Windows는 두 옵션 미지원: `load_more_options_unsupported`). macOS `coverage.exposedOldestDate`(`load_more` 요약에도 있음)는 불러온 가장 오래된 날짜(맨 위 날짜 구분선. 잘린 읽기는 처음 120행 안에서 찾고 없으면 `null`. 그 위에 더 이른 날의 행이 조금 있을 수 있고, 같은 `snapshotId`의 페이지끼리 달라질 수 있음), `oldestDate`는 읽은 최신 1000행 안의 가장 오래된 날짜다. `load_more.pages`는 1~10, `search_messages.load_pages`는 0~10이다. `endOfHistory=null`, `coverage.historyComplete=false`는 의도된 한계다.
+### `members` (macOS)
+- 열린 단체방(일반·팀·오픈채팅) 창의 `대화상대 N명` 버튼으로 목록 팝오버를 열어 최대 `limit`명(기본 1000, 1~3000)을 읽고 `AXCancel`로 닫습니다. 사용자가 이미 열어 둔 목록은 닫지 않습니다(`listWasOpen`).
+- 화면 밖 행도 한 명당 약 15ms로 읽히므로 스크롤하지 않으며, 목록이 열린 상태에서도 같은 방의 읽기·검색이 팝오버를 대화 표로 오인하지 않습니다.
+- 항목: `name`, `rowIndex`, `isSelf`(`badge me`), `role`(`badge openchat king`→`owner`, `badge openchat staff`→`staff`, 그 외 `null`), `badges`.
+- 완료 판정: `memberCount`(버튼 표시 인원), `complete`(전원 읽기 성공), `skippedRows`(못 읽은 행 수), `stopReason`(`complete` · `limit` · `member_row_stalled` · `tool_call_time_limit`).
+- 오류: `member_rows_unavailable`, `member_list_unavailable`(1:1방·나와의 채팅), Windows는 `member_list_unsupported`.
 
-macOS 대화창의 시트·대화상자는 `modal_dialog_present`로 멈추며, 창에 직접 붙은 시트면 `modal: {texts, buttons, dismissible}`을 읽기 전용으로 준다(문구 판단·누르기 없음). 해제는 `close(dismiss_modal="<버튼 라벨>")`로만: `dismissible`(시트 1개·버튼 1개·입력 요소 없음·조회 모두 성공)이고 라벨이 정확히 같을 때 창 검사 → 시트 다시 읽기(문구·버튼·`dismissible`이 그대로일 때만) → 누름 → 직계 시트 0개 확인 → 닫기(`modalDismissed`). 그 밖에는 `modal_not_dismissible`·`modal_label_mismatch`·`modal_changed_before_press`(`modal` 없음 = 시트가 스스로 사라짐, 다시 `close`)·`modal_dismiss_not_confirmed`. `read_many(close_after)`는 누르지 않고 `windowLeftOpen: true`. 시트 없이 `dismiss_modal`을 주면 평소처럼 닫고 `modalDismissed: false`, 누르자 창이 스스로 닫히면 `alreadyClosed: true`+`modalDismissed: true`. 누른 뒤 창 닫힘을 확인하지 못하면 `closed_window_not_observed`(시트는 사라짐, 다시 `close`). 창 자식 조회 실패면 `modal`은 빈 `texts`·`buttons`, `dismissible: false`. Windows는 `dismiss_modal_unsupported`.
+---
 
-전송은 명시적으로 요청받은 방·본문에만 수행한다. `operation_id`는 1~128자의 영문·숫자·`_.:-`다.
-`observed_in_ax`는 텍스트 행 증가와 빈 입력창의 관찰이며 작성자·서버 ACK·상대방 읽음을 보장하지 않는다.
-macOS는 대화창 전체가 아니라 끝부분(전송 전 마지막 15행, 전송 후 그 시작부터 끝까지, 최대 80행)만 읽어 확인한다.
-전송 전 행이 같은 순서로 남아 있고 행 수가 늘었으며 새 행 중 보낸 텍스트가 정확히 한 번이어야 하며, 그 행이 내 메시지 쪽(오른쪽 정렬)으로 확인되어야 한다(위치를 읽지 못하면 확정하지 않는다).
-이모지 하나만 보내면 카카오톡이 큰 이미지로 그리므로, 내 쪽의 설명 없는 이미지 행 하나가 새로 생겼을 때 `reason: new_emoji_image_row_and_empty_composer`로 관찰한다(이모지 종류는 AX로 알 수 없다). 카카오톡은 500자(UTF-16 단위, 이모지는 2, 경계에 걸친 글자(국기·조합 이모지 등 그래핌 클러스터)는 통째로, CRLF는 예외로 쪼갬)를 넘는 메시지를 앞부분과 `…`로만 보여 주므로, 긴 텍스트는 그 모양과 맞는지로 확인한다.
-응답 유실이나 `outcome_unknown`은 같은 ID로 결과만 확인한다. 다른 ID로 재발송하지 않는다.
-구버전(Python)에서 기록된 전송 저널은 `kax migrate-journal`(또는 첫 전송/조회 시 자동)로 단방향 이전되며 같은 `operation_id`의 중복 전송 방지와 결과 조회를 이어간다.
+## 4. 친구 목록·1:1 대화창·프로필 썸네일 (macOS 전용)
 
-이미지는 `read_messages`의 `kind=attachment` 행과 최신 `snapshotId`를 `read_attachment`에 전달한다.
-결과 `imagePath`를 직접 확인한다. 기본은 이미지 반환이며 OCR은 `ocr=true`일 때만 수행한다.
-검색은 이전 결과를 최대 `max_steps`(1..50)번 방문하며 `context_rows`(0..10)만큼 주변 행을 포함한다.
-`searchVerified=false`/`partial`은 검색 동작의 결과가 확인되지 않았다는 뜻이다.
+세 도구 모두 키 입력과 마우스 클릭을 사용하지 않으며, 종료 시(실패·시간 한도 초과 포함) 친구 검색창(`friendSearchWasOpen`·`friendSearchRestored`), 원래 목록의 스크롤 위치(`friendListScrollRestored`), 시작 탭(`startedPane`·`paneRestored`)을 복원합니다. Windows에서는 각각 `friends_unsupported` · `open_friend_chat_unsupported` · `friend_avatar_unsupported`를 반환합니다.
+
+### `friends(query="", limit=100)`
+- 친구 탭 목록을 읽기만 합니다(버튼을 누르지 않음). 화면 밖 행도 AX로 읽어 스크롤하지 않습니다(친구 300명 약 6초, 호출 한도 50초, 행당 약 20ms).
+- **`query` 지정 시**: 친구 탭 검색창에 검색어를 넣어(`AXSelectedText`) 앱의 검색 결과(부분 일치·대소문자 무시, 예: `mj`→`* mj *`)를 그대로 반환합니다. 본인 프로필은 검색에 나오지 않습니다.
+  - 검색창에 이미 같은 검색어가 있더라도 현재 목록이 그 결과인지 보장할 수 없으므로 빈 검색어를 한 번 거쳐 다시 넣고 갱신을 확인합니다.
+- **빈 `query`**: 전체 목록을 반환합니다. 열려 있던 검색어는 잠시 비웠다가 복원합니다.
+  - `sections`: `{rowIndex, title, count}` (내 기본프로필·업데이트한 친구·생일인 친구·즐겨찾기·채널·친구 등). 즐겨찾기 친구는 즐겨찾기와 친구 섹션에 두 번 나오며, 내 기본프로필 행은 `isSelf: true`입니다.
+  - `otherRows`: 친구가 아닌 행(`kind`: `summary` 생일·채널 요약, `nested_list` 업데이트한 친구 띠, `unknown`).
+- **반환 필드**:
+  - `items`: `{rowIndex, name, statusMessage, section, isSelf}` (`open_friend_chat`·`friend_avatar`에는 `name` 원문을 그대로 전달).
+  - `searchResultCount`: 검색 결과 머리글의 수(결과가 없으면 개수 없는 머리글 1행 → `0`).
+  - `unreadableRows`: 이름 또는 행의 자식·동작·라벨을 읽지 못한 행 번호.
+  - `truncated`: `limit`(1~1000) 또는 내부 상한 5000행 도달 여부.
+  - `complete`: 모든 행을 읽었고 `unreadableRows`가 없으며 검색 수와 일치할 때 `true`.
+  - 섹션 머리글이나 행 수준을 못 읽으면 다음 머리글까지 `section`·`isSelf`는 `null`.
+- **검증·오류**:
+  - 검색어를 바꿀 때는 처음 20행의 이름으로 변경을 확인하며, 그 안에 못 읽는 행이 있거나, 요청과 다른 종류의 목록이 남아 있거나, 머리글조차 없는 로딩 상태면 `friend_search_not_observed`로 중단합니다(바꾸지 않은 전체 목록은 해당 행만 `unreadableRows`로 제외).
+  - 사람 행이 있는데 이름을 하나도 못 읽으면 `friend_list_layout_unknown`.
+  - 다 읽은 뒤 검색어·행 수·행 요소·읽은 행 내용을 재대조해 달라졌으면 `friend_list_changed_during_read`.
+  - 원래 검색어로 복원할 때는 이전 목록(행 수와 처음 20행)이 다시 보인 뒤에만 스크롤을 되돌리며, 화면이 같아 변화를 확인할 수 없으면 빈 검색어를 한 번 거칩니다(확인 실패 시 `friendListScrollRestored: false`).
+
+### `open_friend_chat(friend_name)`
+- 채팅 목록에 아직 방이 없는 친구(처음 1:1로 보내는 상대)의 대화창을 엽니다. `open_room`이 `room_not_in_exposed_list`로 멈출 때 이 도구로 창을 연 뒤, 반환된 `windowTitle`로 `send_message`를 호출합니다(메시지는 보내지 않음).
+- **동작 절차**:
+  1. 메인 창에 초점을 준 뒤 친구 탭 검색창에 이름을 입력합니다(이전 검색어와 결과가 같으면 빈 검색어를 한 번 거쳐 갱신 확인).
+  2. `Display Name`이 정확히 같은 친구가 **유일하게 1명**일 때만 검색어·일치 행·셀·창 목록·메인 창 초점(`AXFocusedWindow`)을 재대조한 뒤, 컨텍스트 메뉴(`AXShowMenu`)에서 `"채팅하기"`만 누릅니다(숨김·삭제·차단 미호출, 연 메뉴는 항상 닫음 `menuClosed`).
+  3. 누른 뒤 새로 열려 **초점을 받은** 창 하나(또는 앱이 초점을 옮긴 기존 창)만 인정하고, 검색창·탭 복원 뒤 반환 직전에 그 창이 여전히 같은 제목의 유일한 창인지와 초점을 다시 확인합니다.
+- **성공 반환**: `windowTitle`, `alreadyOpen`, `verifiedVia: "friends_chat_menu"`.
+- **주의사항**:
+  - 친구 확인의 효력은 열린 창에만 유효합니다. `send_message`는 제목으로 창을 다시 찾으므로 두 호출 사이에 창을 닫으면 같은 이름의 단체방이 대신 열릴 수 있습니다. 연 직후 바로 전송하고 창을 닫지 마세요.
+  - 처음 연 빈 1:1 창은 메시지를 보내기 전까지 채팅 목록에 방을 만들지 않습니다.
+  - 본인 프로필은 친구 검색에 나오지 않으므로 나와의 채팅은 `require_self=true`를 사용하세요.
+  - 영어 UI 메뉴 이름(`"Chat"`)은 실측되지 않았습니다.
+  - 복원 시 검색창에는 빈 검색어를 거치지 않으므로 이전 결과와 같아 갱신을 확인하지 못하면 `friendListRefreshObserved: false`가 나올 수 있습니다.
+- **오류 코드**:
+  - 탐색/상태: `friend_not_found`(`candidates` 최대 20개·`candidatesTruncated` 함께 반환), `friend_name_ambiguous`, `friend_row_unreadable`, `friend_rows_unavailable`, `friend_list_layout_unknown`, `friend_search_not_observed`, `search_value_unavailable`, `search_field_state_unreadable`, `pane_unknown`.
+  - 메뉴/초점/창: `friend_list_changed`, `friend_chat_menu_item_not_unique`, `ax_action_failed`, `windows_changed_before_press`, `windows_unavailable`, `main_window_focus_not_observed`, `opened_window_not_focused`(`openedWindowTitle`, `windowOpened`), `friend_chat_title_mismatch`(`openedWindowTitle`, `windowOpened`), `target_room_window_ambiguous`, `window_title_unavailable`, `opened_window_changed`, `opened_window_focus_not_observed`.
+
+### `friend_avatar(friend_name, output_path=null)`
+- 이름이 정확히 같은 친구 1명의 목록 썸네일을 ScreenCaptureKit으로 잘라 PNG(`imagePath`, MCP는 이미지 콘텐츠 함께 반환)로 돌려줍니다. **화면 기록 권한**이 필요합니다.
+- 사용자가 사진을 보고 대상을 확인하도록 보여 주는 참고 자료이며, 썸네일 로딩 완료를 AX로 알 수 없으므로 사진만으로 대상이 맞다고 단정하지 않습니다.
+- `open_friend_chat`과 동일한 검색·단일 일치 규칙을 쓰며, 검색 머리글 수와 읽은 사람 행 수가 캡처 전후 모두 일치해야 합니다(`friend_search_incomplete`, 캡처 후 다르면 `friend_list_changed`).
+- `프로필` 버튼 영역(화면상 40pt)을 0.25초 간격으로 두 번 캡처해 픽셀이 같을 때만 반환합니다(`friend_avatar_not_stable`). 결과는 `imageSource: "friends_list_thumbnail_crop"`, `originalImage: false`, `pointSize`, `width`·`height`(포인트의 2배 픽셀로 저장하므로 1배율 디스플레이에서는 확대되어 흐릿함). 프로필 팝업("프로필 보기")은 60pt로 크게 다르지 않고 팝오버와 채팅·통화 버튼을 띄우므로 사용하지 않습니다.
+- 오류: `friend_not_found`(빈 결과 포함 `candidates`), `friend_name_ambiguous`, `friend_search_incomplete`, `friend_avatar_obscured`(팝오버·메뉴·시트 가림), `friend_avatar_overlay_unknown`, `friend_avatar_not_visible`(화면 밖), `friend_avatar_not_stable`, `friend_avatar_changed_during_capture`, `friend_list_changed`, `screen_recording_permission_required`.
+
+---
+
+## 5. 대화 읽기·이전 대화·첨부·검색
+
+### `read_messages`
+- 열린 창의 macOS AX 노출 행 또는 Windows 클립보드 원문에서 최신 기준 최대 **1000행**을 수집하고, 한 페이지에 `limit`(1~500)행씩 반환합니다.
+- **페이지네이션**: `hasMore: true`이면 `nextOffset`과 `snapshotId`를 다음 호출의 `offset`·`snapshot_id`로 넘깁니다. 스냅샷이 달라지면 `snapshot_changed`가 반환되므로 `offset=0`부터 다시 읽으세요. 1000행 제한으로 오래된 행이 잘리면 `coverage.truncatedBefore`와 최상위 `warning`이 붙습니다.
+- **macOS 메시지 메타데이터**:
+  - `kind`: `text` · `attachment` · `file`(`file.name`·`size`·`expiresAt`) · `system`(`systemType`: `join`·`leave`·`kick`·`invite`·`role`·`hidden`·`deleted`·`notice`, `target`) · `date_separator` · `unclassified`. (`systemType`은 가운데 정렬 행의 문구 추정값.)
+  - 보낸 사람: `sender`(그 행에 보이는 이름), `isSelf`, `groupSender`, `senderSource`(`row` · `inherited` 앞 행에 시각이 없어 이어받음 · `self_layout` 묶음 시작 이름 없는 행의 `AXFrame` 오른쪽 정렬 확인 · `not_own_layout` 오른쪽이 아닌 이름 없는 행 → `groupSender: null`). 말풍선 위치 확인으로 50~60행 기준 약 0.1~0.4초 추가 소요됩니다. 이름 칸과 파일 이름은 시각·`수정됨`·`안읽음` 판정에 섞지 않습니다.
+  - 기타: `timeText` · `groupTimeText`(묶음 끝 시각), `date`(ISO) · `dateText`(위쪽 최근 날짜 구분선 기준), `unreadCount`("안읽음 N"), `edited`("수정됨"), `truncated`(500자 UTF-16 절단 여부).
+  - 하위 호환 개수(`textMessageCount`·`unclassifiedRowCount`·`attachmentRowCount`)는 이전 버전 전송 저널 호환을 위해 `system`은 텍스트, `date_separator`·`file`은 미분류로 집계합니다.
+- **macOS `from="oldest"`**:
+  - 가장 오래된 행부터 센 `offset`으로 1000행 제한 없이 `limit`≤500행씩 읽습니다(`coverage.scope: "rows_from_oldest_loaded"`, `historyComplete: false`).
+  - 아래에 새 메시지가 와도 위치가 고정되며, 위쪽에 더 오래된 행이 불러와지면 `snapshot_changed`, 읽는 도중 행이 바뀌면 `transcript_changed_during_read`가 반환됩니다(2페이지부터 첫 페이지 `snapshotId` 필수).
+  - 날짜·내 메시지 맥락을 맞추기 위해 페이지 위 30행과 필요 시 첫 날짜 구분선까지 최대 300행을 추가 탐색합니다(`coverage.dateSearch`: `page`·`above`·`none_above`·`not_found`·`failed`, 못 찾으면 `null`).
+  - `hasMore`·`total`은 불러온 전체 기준, 종류별 개수는 해당 페이지 기준이며 `exposedOldestDate`는 첫 페이지에만 포함됩니다.
+  - `from="oldest"`의 `snapshotId`는 `read_attachment`에 쓸 수 없습니다(첨부는 기본 `from="newest"`의 `snapshotId` 사용). 화면 밖 행이라 500행에 약 17~35초 걸립니다. Windows는 `read_from_oldest_unsupported`.
+- **`exposedOldestDate` vs `oldestDate` (macOS)**:
+  - `coverage.exposedOldestDate`(`load_more` 요약에도 포함)는 1000행 제한과 무관하게 현재 불러온 가장 오래된 날짜 구분선입니다(잘린 읽기는 처음 120행 안에서 탐색, 없으면 `null`, 같은 `snapshotId`의 페이지 간 달라질 수 있음). 맨 위 행이 하루 중간부터 시작하면 그 위에 더 이른 날의 행이 일부 있을 수 있습니다.
+  - `oldestDate`는 실제로 읽은 최신 1000행 안의 가장 오래된 날짜입니다.
+
+### `read_many`
+- 1~20개 방을 읽습니다. macOS는 최대 4개 워커(`max_workers`, 기본 3)로 병렬, Windows는 포커스·클립보드 보호를 위해 순차 조회합니다(`parallel: false`).
+- 일부 방이 실패해도 `items`에 방별 결과를 보존합니다(`status: "partial"` 시 방별 `reason` 확인).
+- `open_room`이 확인한 실제 창 제목으로 읽고 닫으며, 결과에 실제 제목 `windowTitle`과 요청 이름 `requestedTitle`이 함께 담깁니다.
+- `close_after: true`는 이번 호출이 새로 연 창만 닫으며 기존 창과 초안을 보존합니다. 안내 시트로 닫지 못한 창은 `windowLeftOpen: true`와 `modal`을 반환합니다.
+
+### `load_more`
+- 열린 대화창에서 이전 대화를 최대 `pages`(1~10)단계 요청합니다. 전체 과거 기록의 완전성은 보장하지 않습니다(`historyComplete: false`, `endOfHistory: null`).
+- **기본 응답(macOS 요약)**: 본문 대신 단계별 행 수(`steps`), `after` 요약(`snapshotId`·`total`·`oldestDate`·`newestDate`·`rowsTruncated`·`truncatedBefore`), `exposedOldestDate`, `warning`, `itemsIncluded: false`를 반환합니다. 본문은 반환된 `snapshotId`로 `read_messages`를 호출해 읽고, 본문까지 한 번에 받으려면 `include_items=true`를 지정합니다(`steps` 전체와 `after.items` 반환; 실패 응답과 Windows는 기존 형식 유지).
+- **macOS 추가 옵션**:
+  - `read_after=false`: 마지막 최신 1000행 읽기를 건너뛰어 몇 초 안에 끝내고 `steps`·`loadStopReason`·`exposedOldestDate`·`readAfter: false`만 반환합니다(`after` 없음, `snapshotId: null`, `include_items=true`와 병용 불가).
+  - `until_date="YYYY-MM-DD"`: 맨 위 날짜 구분선(맨 위 6행, 없으면 처음 120행 내)이 지정 날짜 이하이면 `loadStopReason: "until_date"`로 멈춥니다(그 날짜 시작까지 불러왔다는 뜻이며 대화의 처음은 아님).
+  - Windows에서 두 옵션을 쓰면 `load_more_options_unsupported`.
+- **단계 판정 (macOS)**: 단계마다 맨 위 6행을 확인해 맨 위 행이 바뀌거나 행 수가 5행 이상 늘어야 로드된 것으로 인정합니다(`loadProbe: "first_rows"`). 맨 위 행을 못 읽으면 행 수 비교로 폴백합니다(`loadProbe: "step_row_counts"`, 이때 `until_date` 정지 미적용). 불러오지 못한 단계가 나오면 `loadStopReason: "no_new_rows"`로 멈추며(일시적일 수 있으므로 필요 시 재호출), 시간 초과 시 `tool_call_time_limit`입니다.
+
+### `read_attachment`
+- `read_messages`(기본 `from="newest"`)에서 얻은 `kind: "attachment"` 행의 `rowIndex`와 최신 `snapshotId`로 사진 영역을 PNG(`imagePath`, MCP는 이미지 콘텐츠 포함)로 반환합니다.
+- 기본값은 `ocr=false`이며 텍스트 추출이 필요할 때만 `ocr=true`를 지정합니다. `output_path` 미지정 시 임시 PNG가 생성되며, 지정 시 존재하지 않는 절대 경로여야 합니다.
+- macOS 14.2+ 및 화면 기록 권한이 필요합니다. Windows는 `PrintWindow`로 캡처하며 필요 시 스크롤 후 가능한 범위에서 위치를 복원합니다.
+
+### `search_messages` · `close_search`
+- `use_app_search=true`(기본): 대화창 내 앱 검색의 이전 결과를 최대 `max_steps`(1~50)회 방문하며 주변 `context_rows`(0~10)행과 함께 반환합니다. `load_pages`(0~10)를 주면 검색 전 이전 대화를 먼저 요청합니다(`historyLoad`에 단계별 행 수 포함).
+- `use_app_search=false`: 앱 검색 UI를 건드리지 않고 현재 노출된 본문에서만 문자 그대로 검색합니다.
+- macOS는 최신 **5000행**까지 읽어 검색하며, 그보다 오래된 노출 행이 있으면 `unsearchedRowRange`(`start`·`end`·`count`)로 미검색 범위를 알립니다. 이 경로에서는 말풍선 위치를 읽지 않아 `isSelf`가 `null`일 수 있습니다.
+- `searchVerified: false` 또는 `partial`은 검색 동작의 결과를 확인하지 못했다는 뜻입니다. 겹치는 스냅샷 때문에 같은 메시지가 중복 포함될 수 있으며, `close_search`는 초안을 건드리지 않고 검색 UI만 닫습니다.
+
+---
+
+## 6. 메시지 전송 및 결과 확인
+
+### `send_message` · `send_result`
+- **입력 제약**: `operation_id`는 1~128자의 영문·숫자·`_.:-`, `text`는 공백 제외 비어 있지 않은 최대 16,000 UTF-8 바이트, `wait_seconds`는 0~20초(기본 `send_message` 3초, `send_result` 0초).
+- **저널과 멱등성**: 전송 직전 본문 해시와 함께 본인 전용 파일(`0600`)에 기록합니다. 같은 `operation_id`는 재전송하지 않으며, 다른 방이나 다른 본문에 재사용하면 거부합니다.
+- **관찰 기반 확인 (`observed_in_ax`)**:
+  - `observed_in_ax`는 새 본문 행 출현과 빈 입력창을 관찰했다는 뜻이며 작성자·서버 ACK·상대방 읽음 확인이 아닙니다.
+  - macOS는 대화창 전체가 아니라 끝부분(전송 전 마지막 15행, 전송 후 그 시작부터 끝까지 최대 80행)만 읽어 전송 전 행의 순서 유지, 행 수 증가, 새 행 중 보낸 본문의 정확히 1회 출현, 내 메시지 쪽(오른쪽 정렬) 위치를 모두 확인합니다(위치를 못 읽으면 확정하지 않음).
+  - **단일 이모지**: 카카오톡이 큰 이미지로 그리므로 내 쪽의 설명 없는 이미지 행 1개가 새로 생기면 `reason: "new_emoji_image_row_and_empty_composer"`로 관찰합니다(이모지 종류는 AX로 판별 불가).
+  - **500자 초과 메시지**: 카카오톡이 500자(UTF-16 단위, 이모지 2, 경계에 걸친 그래핌 클러스터는 통째로, CRLF는 예외로 분할)에서 앞부분과 `…`로 줄여 표시하므로 그 절단 형태와 일치하는지로 확인합니다.
+- **미확정 결과 처리**: 타임아웃이나 `outcome_unknown`에서는 **새 `operation_id`로 재발송하지 말고** 원래 ID로 `send_result`만 호출하세요(`send_result`는 창을 열거나 재전송하지 않고 읽기만으로 재확인합니다).
+- **구버전(Python) 저널 이전**: `kax migrate-journal` 또는 첫 `send_message`/`send_result` 호출 시 구버전 기록(`~/.config/kakaotalk-reader/ax-send-operations` 또는 `%LOCALAPPDATA%\kakaotalk-ax\ax-send-operations`)이 단방향으로 자동 이전됩니다. 이전 결과가 `partial`이면 해당 ID의 전송·조회가 차단되므로 `sourceDir`의 손상된 원본을 백업에서 복구한 뒤 다시 실행하세요.
+
+---
+
+## 7. 공통 제약·재시도·시간 한도
+
+- **일시적 창 탐색 실패 재시도 (macOS)**: UI를 건드리기 전 단계에서 `main_window_not_unique` 또는 읽기 중 `target_room_window_not_open`이 발생하면 0.3초 뒤 1회 자동 재시도합니다(`retriedAfter`). `send_message`·`send_result`는 방 열기와 확인 읽기 경로를 재시도하지 않습니다.
+- **권한 안내**: `accessibility_permission_required` 응답에는 권한을 켜야 할 위치 `hint`와 실제 실행 파일 `executablePath`가 함께 포함됩니다.
+- **macOS AX 시간 한도 환경변수**:
+  - `KAX_READ_TIMEOUT_SECS` (기본 `8`, 범위 `1..120`): 읽기가 **멈춘 채로** 이 시간이 지나면 `accessibility_read_limit`으로 중단합니다. 행을 하나 읽을 때마다 타이머가 초기화되므로 꾸준히 읽히는 동안에는 끊기지 않습니다.
+  - `KAX_CALL_TIMEOUT_SECS` (기본 `120`, 범위 `5..600`): `read_messages`·`load_more`·`search_messages` 도구 호출 1회 전체 시간 한도입니다. 초과 시 `tool_call_time_limit`(`load_more`는 `loadStopReason: "tool_call_time_limit"`). `read_many`는 방마다 별도 적용합니다.
+- **macOS 화면 밖 행 성능**: macOS 카카오톡은 화면 밖 행의 AX 요청마다 셀을 새로 생성해 행당 수십 ms가 걸립니다(보이는 행은 1ms 미만). 수천 행 읽기에는 수십 초가 걸릴 수 있습니다.
+- **Windows 안전장치**:
+  - 미실행(`app_not_running`), 미로그인(`not_logged_in`), 잠금모드(`lock_mode_active`), 모달(`modal_dialog_present`), 동명 열린 창(`target_room_window_ambiguous`), 기존 초안(`existing_draft_preserved`) 시 차단합니다.
+  - 포커스·클립보드 개입 직전 사용자의 실시간 입력이 감지되면 작업을 끊지 않고 `user_input_active`로 중단하며, 사용 후 포커스와 다중 포맷 클립보드를 복원합니다.
