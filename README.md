@@ -1,5 +1,12 @@
 # kakaotalk-ax
 
+[![CI](https://github.com/HyunSeob/kakaotalk-ax/actions/workflows/ci.yml/badge.svg)](https://github.com/HyunSeob/kakaotalk-ax/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/HyunSeob/kakaotalk-ax)](https://github.com/HyunSeob/kakaotalk-ax/releases/latest)
+[![crates.io](https://img.shields.io/crates/v/kakaotalk-ax)](https://crates.io/crates/kakaotalk-ax)
+![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-lightgrey)
+![MCP](https://img.shields.io/badge/MCP-server-blue)
+[![License: MIT](https://img.shields.io/github/license/HyunSeob/kakaotalk-ax)](LICENSE)
+
 macOS와 Windows의 공식 카카오톡 앱에서 채팅방 탐색, 본문·사진 읽기, 검색, 메시지 전송을 제공하는 단일 네이티브 바이너리(`kax`) CLI·MCP 서버입니다.
 
 `kax` 실행 파일 하나로 macOS에서는 Accessibility(AX)·ScreenCaptureKit·Vision OCR을, Windows에서는 Win32 API·WinRT OCR을 직접 호출합니다. Python, Xcode, Rust 도구 체인 설치가 필요하지 않으며, 카카오톡 DB·프로세스 메모리·네트워크 데이터에는 접근하지 않습니다.
