@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use kakaotalk_ax::ax_core::KakaoBackend;
@@ -100,6 +100,10 @@ struct DesktopState {
     armed: bool,
     require_physical_arm: bool,
     block_restore_to: Option<usize>,
+    scroll_pages: Vec<Frame>,
+    scroll_page_index: usize,
+    scroll_user_interrupt_at_wheel: Option<usize>,
+    wheel_calls: usize,
 }
 
 struct Desktop {
@@ -173,6 +177,10 @@ impl Desktop {
                 armed: false,
                 require_physical_arm: false,
                 block_restore_to: None,
+                scroll_pages: Vec::new(),
+                scroll_page_index: 0,
+                scroll_user_interrupt_at_wheel: None,
+                wheel_calls: 0,
             }),
         });
         d.add_chat(20, NAME);
@@ -443,7 +451,21 @@ impl Win32Api for Desktop {
         }
         Ok(())
     }
-    fn wheel(&self, _hwnd: usize, _delta: i32) -> Result<()> { Ok(()) }
+    fn wheel(&self, _hwnd: usize, delta: i32) -> Result<()> {
+        let mut st = self.st.lock().unwrap();
+        st.wheel_calls += 1;
+        if !st.scroll_pages.is_empty() {
+            if delta < 0 && st.scroll_page_index + 1 < st.scroll_pages.len() {
+                st.scroll_page_index += 1;
+            } else if delta > 0 && st.scroll_page_index > 0 {
+                st.scroll_page_index -= 1;
+            }
+        }
+        if st.scroll_user_interrupt_at_wheel == Some(st.wheel_calls) {
+            st.input += 100;
+        }
+        Ok(())
+    }
     fn tick(&self) -> u32 { self.st.lock().unwrap().input + 500 }
     fn last_input(&self) -> Result<u32> { Ok(self.st.lock().unwrap().input) }
     fn idle(&self, _ms: u32) -> Result<u32> {
@@ -553,6 +575,9 @@ impl Win32Api for Desktop {
         if st.minimized.contains(&hwnd) {
             return Ok(make_frame(160, 28, &[]));
         }
+        if !st.scroll_pages.is_empty() && (hwnd == 11502 || hwnd == 11503) {
+            return Ok(st.scroll_pages[st.scroll_page_index].clone());
+        }
         if st.ctrl_a_selected || st.drag_selected {
             if let Some(ref sf) = st.selected_frame {
                 return Ok(sf.clone());
@@ -601,6 +626,7 @@ impl ClipboardBackend<Desktop> for DesktopClipboard {
 
 struct MockOcr {
     lines: Mutex<Vec<OcrLine>>,
+    queued: Mutex<VecDeque<Vec<OcrLine>>>,
     calls: Mutex<usize>,
 }
 
@@ -608,6 +634,9 @@ impl OcrBackend for MockOcr {
     fn check_available(&self, _language: &str) -> Result<()> { Ok(()) }
     fn recognize(&self, _language: &str, _frame: &Frame) -> Result<Vec<OcrLine>> {
         *self.calls.lock().unwrap() += 1;
+        if let Some(next) = self.queued.lock().unwrap().pop_front() {
+            return Ok(next);
+        }
         Ok(self.lines.lock().unwrap().clone())
     }
 }
@@ -633,6 +662,7 @@ fn setup() -> (
             width: 6.0,
             height: 10.0,
         }]),
+        queued: Mutex::new(VecDeque::new()),
         calls: Mutex::new(0),
     });
     let win = WindowsAx::with_roots(
@@ -1215,15 +1245,127 @@ fn foreground_restore_failure_is_propagated_not_swallowed_in_drop() {
     assert_eq!(res["reason"], "foreground_restore_failed");
 }
 
+fn room_list_page_frame(page_idx: u8, rows: usize) -> Frame {
+    let height = rows.max(1) * 70;
+    let mut rects = vec![(0, 0, 360, height, (255, 255, 255))];
+    let avatar_color = (40u8.saturating_add(page_idx.saturating_mul(35)), 80, 120);
+    for i in 0..rows {
+        rects.push((18, i * 70 + 15, 60, i * 70 + 55, avatar_color));
+    }
+    make_frame(360, height, &rects)
+}
+
+fn ocr_room_name(name: &str) -> Vec<OcrLine> {
+    vec![OcrLine {
+        text: name.into(),
+        x: 0.0,
+        y: 8.0,
+        width: 80.0,
+        height: 14.0,
+    }]
+}
+
 #[test]
-fn room_list_scroll_is_a_structured_block_on_windows() {
-    let (_api, _clip, ocr, win, _dir) = setup();
+fn room_list_scroll_collects_deduplicated_pages_and_restores_position() {
+    let (api, _clip, ocr, win, _dir) = setup();
+    api.enable_main_tabs();
+    {
+        let mut st = api.st.lock().unwrap();
+        st.scroll_pages = vec![
+            room_list_page_frame(0, 2),
+            room_list_page_frame(1, 2),
+            room_list_page_frame(2, 2),
+        ];
+        // Start mid-list (page 1) to verify rewind-to-top + restore-to-page-1.
+        st.scroll_page_index = 1;
+    }
+    // Page 0: [방A, 방B], Page 1: [방B, 방C] (overlap 방B), Page 2: [방C, 방D] (overlap 방C)
+    {
+        let mut q = ocr.queued.lock().unwrap();
+        for name in ["방A", "방B", "방B", "방C", "방C", "방D"] {
+            q.push_back(ocr_room_name(name));
+        }
+    }
+
     let out = win.rooms("", true, 300, None).unwrap();
-    assert_eq!(out["status"], "blocked");
-    assert_eq!(out["reason"], "room_list_scroll_unsupported");
-    assert_eq!(*ocr.calls.lock().unwrap(), 0, "nothing was captured");
+    assert_eq!(out["status"], "ok");
+    assert_eq!(out["scope"], "scrolled_room_list");
+    assert_eq!(out["stopReason"], "end_of_list");
+    assert_eq!(out["scrollRestored"], true);
+    assert_eq!(out["userScrolled"], false);
+    assert_eq!(out["itemsCollected"], 4);
+    assert_eq!(out["total"], 4);
+    let names: Vec<&str> = out["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["방A", "방B", "방C", "방D"]);
+    assert_eq!(api.st.lock().unwrap().scroll_page_index, 1, "original page restored");
     // Out-of-range limits are still argument errors.
     assert!(win.rooms("", true, 0, None).is_err());
+}
+
+#[test]
+fn room_list_scroll_stops_at_limit_and_filters_query() {
+    let (api, _clip, ocr, win, _dir) = setup();
+    api.enable_main_tabs();
+    {
+        let mut st = api.st.lock().unwrap();
+        st.scroll_pages = vec![
+            room_list_page_frame(0, 2),
+            room_list_page_frame(1, 2),
+            room_list_page_frame(2, 2),
+        ];
+        st.scroll_page_index = 0;
+    }
+    {
+        let mut q = ocr.queued.lock().unwrap();
+        for name in ["가족방", "개발팀", "개발팀", "친구방"] {
+            q.push_back(ocr_room_name(name));
+        }
+    }
+
+    let out = win.rooms("개발", true, 3, None).unwrap();
+    assert_eq!(out["status"], "ok");
+    assert_eq!(out["stopReason"], "limit");
+    assert_eq!(out["itemsCollected"], 3);
+    assert_eq!(out["totalExposed"], 3);
+    assert_eq!(out["total"], 1);
+    assert_eq!(out["items"][0]["name"], "개발팀");
+    assert_eq!(out["scrollRestored"], true);
+    assert_eq!(api.st.lock().unwrap().scroll_page_index, 0);
+}
+
+#[test]
+fn room_list_scroll_aborts_without_restoring_when_user_scrolls() {
+    let (api, _clip, ocr, win, _dir) = setup();
+    api.enable_main_tabs();
+    {
+        let mut st = api.st.lock().unwrap();
+        st.scroll_pages = vec![
+            room_list_page_frame(0, 2),
+            room_list_page_frame(1, 2),
+            room_list_page_frame(2, 2),
+        ];
+        st.scroll_page_index = 0;
+        // Wheel #1 is the top-check (+360, no-op at page 0); wheel #2 moves to page 1 and triggers user input.
+        st.scroll_user_interrupt_at_wheel = Some(2);
+    }
+    {
+        let mut q = ocr.queued.lock().unwrap();
+        for name in ["방1", "방2", "방2", "방3"] {
+            q.push_back(ocr_room_name(name));
+        }
+    }
+
+    let out = win.rooms("", true, 10, None).unwrap();
+    assert_eq!(out["status"], "ok");
+    assert_eq!(out["stopReason"], "user_scrolled");
+    assert_eq!(out["userScrolled"], true);
+    assert_eq!(out["scrollRestored"], false);
+    assert_eq!(api.st.lock().unwrap().scroll_page_index, 1, "does not overwrite user scroll position");
 }
 
 #[test]
