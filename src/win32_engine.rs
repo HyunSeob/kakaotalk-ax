@@ -23,6 +23,7 @@ use crate::win32_api::{
 };
 use crate::win32_attachment::{viewport_key, PhotoLocator, PhotoLocatorHost};
 use crate::win32_clipboard::{ClipboardBackend, ForegroundGuard};
+use crate::win32_image::Frame;
 use crate::win32_rows::{blank_chat, room_items, transcript_rows, RoomItem};
 
 pub const WIN32_SOURCE: &str = "windows_win32";
@@ -33,6 +34,49 @@ const TOP_CLASSES: &[&str] = &["EVA_Window_Dblclk", "#32770"];
 const LIST_CLASS: &str = "EVA_VH_ListControl_Dblclk";
 const COMPOSER_CLASS: &str = "RICHEDIT50W";
 const PLACEHOLDERS: &[&str] = &["메시지 입력", "Enter a message", "Type a message"];
+const ROOM_SCROLL_WHEEL_DELTA: i32 = 360;
+const ROOM_SCROLL_MAX_STEPS: usize = 200;
+const ROOM_SCROLL_DEADLINE_SECS: f64 = 30.0;
+const ROOM_SCROLL_SETTLE_SECS: f64 = 0.25;
+const ROOM_SCROLL_POLL_SECS: f64 = 0.02;
+
+struct ScrolledRoomsOutcome {
+    items: Vec<RoomItem>,
+    stop_reason: &'static str,
+    scroll_steps: usize,
+    scroll_restored: bool,
+    user_scrolled: bool,
+}
+
+fn room_row_same(a: &RoomItem, b: &RoomItem) -> bool {
+    a.name == b.name && a.preview == b.preview && a.unread == b.unread && a.is_self == b.is_self
+}
+
+/// Merge a newly captured room page onto `collected`, deduplicating the longest overlapping
+/// suffix/prefix between consecutive scrolled viewports while preserving order.
+fn merge_scrolled_room_page(collected: &mut Vec<RoomItem>, page: &[RoomItem]) -> usize {
+    if page.is_empty() {
+        return 0;
+    }
+    let max_overlap = collected.len().min(page.len());
+    let mut overlap = 0usize;
+    for k in (1..=max_overlap).rev() {
+        let tail = &collected[collected.len() - k..];
+        let head = &page[..k];
+        if tail.iter().zip(head.iter()).all(|(a, b)| room_row_same(a, b)) {
+            overlap = k;
+            break;
+        }
+    }
+    let mut added = 0usize;
+    for item in &page[overlap..] {
+        let mut next = item.clone();
+        next.row_index = collected.len();
+        collected.push(next);
+        added += 1;
+    }
+    added
+}
 
 fn tab_y_offset(tab_id: i32) -> Option<i32> {
     match tab_id {
@@ -464,11 +508,15 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> WindowsAx<A, C, O> {
 
     fn list_rows(&self, hwnd: usize) -> Result<Vec<RoomItem>> {
         let frame = self.api.capture(hwnd)?;
+        self.list_rows_from_frame(hwnd, &frame)
+    }
+
+    fn list_rows_from_frame(&self, hwnd: usize, frame: &Frame) -> Result<Vec<RoomItem>> {
         let dpi = self.api.get_dpi_for_window(hwnd);
         let dpi = if dpi == 0 { 96 } else { dpi };
         let mut ocr_err: Option<KaxError> = None;
         let items = room_items(
-            &frame,
+            frame,
             |crop| match self.ocr.recognize("ko", crop) {
                 Ok(lines) => lines,
                 Err(e) => {
@@ -484,6 +532,191 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> WindowsAx<A, C, O> {
             return Err(err);
         }
         Ok(items)
+    }
+
+    fn step_room_wheel(
+        &self,
+        listing: usize,
+        delta: i32,
+        prev_key: [u8; 32],
+    ) -> Result<Option<(Frame, [u8; 32])>> {
+        self.api.wheel(listing, delta)?;
+        let changed = until(
+            || {
+                let frame = self.api.capture(listing).ok()?;
+                let key = viewport_key(&frame).ok()?;
+                if key != prev_key {
+                    Some((frame, key))
+                } else {
+                    None
+                }
+            },
+            ROOM_SCROLL_SETTLE_SECS,
+            ROOM_SCROLL_POLL_SECS,
+        );
+        Ok(changed)
+    }
+
+    fn scroll_list_rows(&self, listing: usize, limit: usize) -> Result<ScrolledRoomsOutcome> {
+        let deadline = Instant::now() + Duration::from_secs_f64(ROOM_SCROLL_DEADLINE_SECS);
+        let initial_input = self.api.last_input()?;
+        let initial_frame = self.api.capture(listing)?;
+        let initial_key = viewport_key(&initial_frame)?;
+
+        let mut current_frame = initial_frame;
+        let mut current_key = initial_key;
+        let mut up_steps = 0usize;
+        let mut down_steps = 0usize;
+        let mut user_scrolled = false;
+        let mut stop_reason: &'static str = "end_of_list";
+
+        // 1. Rewind to the top of the room list so collection starts consistently from row 0.
+        while up_steps < ROOM_SCROLL_MAX_STEPS {
+            if self.api.last_input()? != initial_input {
+                user_scrolled = true;
+                stop_reason = "user_scrolled";
+                break;
+            }
+            if Instant::now() >= deadline {
+                stop_reason = "tool_call_time_limit";
+                break;
+            }
+            match self.step_room_wheel(listing, ROOM_SCROLL_WHEEL_DELTA, current_key)? {
+                Some((frame, key)) => {
+                    current_frame = frame;
+                    current_key = key;
+                    up_steps += 1;
+                }
+                None => break,
+            }
+        }
+
+        // 2. Collect rooms page by page from top to bottom.
+        let mut collected: Vec<RoomItem> = Vec::new();
+        if !user_scrolled && stop_reason != "tool_call_time_limit" {
+            let first_page = self.list_rows_from_frame(listing, &current_frame)?;
+            merge_scrolled_room_page(&mut collected, &first_page);
+
+            if collected.len() >= limit {
+                stop_reason = "limit";
+            } else {
+                let mut consecutive_no_new = 0usize;
+                while down_steps < ROOM_SCROLL_MAX_STEPS {
+                    if self.api.last_input()? != initial_input {
+                        user_scrolled = true;
+                        stop_reason = "user_scrolled";
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        stop_reason = "tool_call_time_limit";
+                        break;
+                    }
+                    match self.step_room_wheel(listing, -ROOM_SCROLL_WHEEL_DELTA, current_key)? {
+                        Some((frame, key)) => {
+                            current_frame = frame;
+                            current_key = key;
+                            down_steps += 1;
+                            let page = self.list_rows_from_frame(listing, &current_frame)?;
+                            let added = merge_scrolled_room_page(&mut collected, &page);
+                            if collected.len() >= limit {
+                                stop_reason = "limit";
+                                break;
+                            }
+                            if added == 0 {
+                                consecutive_no_new += 1;
+                                if consecutive_no_new >= 2 {
+                                    stop_reason = "no_new_rows";
+                                    break;
+                                }
+                            } else {
+                                consecutive_no_new = 0;
+                            }
+                        }
+                        None => {
+                            stop_reason = "end_of_list";
+                            break;
+                        }
+                    }
+                }
+                if down_steps >= ROOM_SCROLL_MAX_STEPS && collected.len() < limit {
+                    stop_reason = "tool_call_time_limit";
+                }
+            }
+        }
+
+        // 3. Restore original scroll position unless the user intervened.
+        let mut scroll_restored = false;
+        if !user_scrolled {
+            if current_key == initial_key {
+                scroll_restored = true;
+            } else {
+                let net_down = down_steps as isize - up_steps as isize;
+                let restore_delta = if net_down > 0 {
+                    ROOM_SCROLL_WHEEL_DELTA
+                } else {
+                    -ROOM_SCROLL_WHEEL_DELTA
+                };
+                let max_restore = down_steps + up_steps + 2;
+                for _ in 0..max_restore {
+                    if self.api.last_input()? != initial_input {
+                        user_scrolled = true;
+                        break;
+                    }
+                    match self.step_room_wheel(listing, restore_delta, current_key)? {
+                        Some((_frame, key)) => {
+                            current_key = key;
+                            if current_key == initial_key {
+                                scroll_restored = true;
+                                break;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+
+        collected.truncate(limit);
+        for (idx, item) in collected.iter_mut().enumerate() {
+            item.row_index = idx;
+        }
+
+        Ok(ScrolledRoomsOutcome {
+            items: collected,
+            stop_reason,
+            scroll_steps: down_steps,
+            scroll_restored,
+            user_scrolled,
+        })
+    }
+
+    fn scrolled_room_output(
+        filtered: &[RoomItem],
+        query: &str,
+        search_query: &str,
+        outcome: &ScrolledRoomsOutcome,
+    ) -> Value {
+        let mut extra = Map::new();
+        extra.insert("textExact".to_string(), json!(false));
+        extra.insert("query".to_string(), json!(query));
+        extra.insert("searchQuery".to_string(), json!(search_query));
+        extra.insert("scope".to_string(), json!("scrolled_room_list"));
+        extra.insert("rowsSource".to_string(), json!("windows_ocr+scroll"));
+        extra.insert("total".to_string(), json!(filtered.len()));
+        extra.insert("totalExposed".to_string(), json!(outcome.items.len()));
+        extra.insert("itemsCollected".to_string(), json!(outcome.items.len()));
+        extra.insert("reportedRowCount".to_string(), Value::Null);
+        extra.insert("historyComplete".to_string(), json!(false));
+        extra.insert("stopReason".to_string(), json!(outcome.stop_reason));
+        extra.insert("scrollSteps".to_string(), json!(outcome.scroll_steps));
+        extra.insert("scrollRestored".to_string(), json!(outcome.scroll_restored));
+        extra.insert("userScrolled".to_string(), json!(outcome.user_scrolled));
+        extra.insert("listChanged".to_string(), json!(false));
+        extra.insert(
+            "items".to_string(),
+            Value::Array(filtered.iter().map(RoomItem::to_public_json).collect()),
+        );
+        response("ok", OCR_SOURCE, extra)
     }
 
     fn room_output(items: &[RoomItem], query: &str, search_query: &str, total_exposed: usize) -> Value {
@@ -1455,10 +1688,6 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> KakaoBackend for Window
             // Same structured shape as every other Windows block, so MCP callers get the reason.
             return Ok(blocked_response(OCR_SOURCE, "folder_unsupported"));
         }
-        if scroll {
-            // Same structured shape as every other Windows block, so MCP callers get the reason.
-            return Ok(blocked_response(OCR_SOURCE, "room_list_scroll_unsupported"));
-        }
         self.run_desktop(OCR_SOURCE, || {
             let app = self.app(true)?;
             let controls = self.room_controls(&app)?;
@@ -1471,8 +1700,20 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> KakaoBackend for Window
             if !self.api.is_window_visible(listing) {
                 return Err(KaxError::blocked("room_list_not_visible"));
             }
-            let items = self.list_rows(listing)?;
             let needle = caseless::default_case_fold_str(query);
+            if scroll {
+                let outcome = self.scroll_list_rows(listing, limit as usize)?;
+                let filtered: Vec<RoomItem> = outcome
+                    .items
+                    .iter()
+                    .filter(|i| caseless::default_case_fold_str(&i.name).contains(&needle))
+                    .cloned()
+                    .collect();
+                return Ok(Self::scrolled_room_output(
+                    &filtered, query, &previous, &outcome,
+                ));
+            }
+            let items = self.list_rows(listing)?;
             let filtered: Vec<RoomItem> = items
                 .iter()
                 .filter(|i| caseless::default_case_fold_str(&i.name).contains(&needle))

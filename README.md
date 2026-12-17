@@ -96,7 +96,7 @@ kax ax-call send_result --args-file /absolute/path/result.json
 | 분류 | 기능 | MCP 도구 | 플랫폼 |
 |---|---|---|---|
 | 창·방 | 열린 창 확인 | `kakaotalk_ax_windows` | 공통 |
-| 창·방 | 채팅방 목록 (`scroll`·`folder` 지원) | `kakaotalk_ax_rooms` | 공통 (`scroll`·`folder`: macOS) |
+| 창·방 | 채팅방 목록 (`scroll`·`folder` 지원) | `kakaotalk_ax_rooms` | 공통 (`folder`: macOS) |
 | 창·방 | 채팅방 폴더 목록 | `kakaotalk_ax_folders` | macOS |
 | 창·방 | 앱의 방 검색 / 해제 | `kakaotalk_ax_search_rooms` | 공통 |
 | 창·방 | 방 열기 / 창 닫기 | `kakaotalk_ax_open` / `kakaotalk_ax_close` | 공통 |
