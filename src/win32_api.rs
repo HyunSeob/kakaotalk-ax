@@ -278,6 +278,9 @@ pub trait Win32Api: Send + Sync {
     fn is_iconic(&self, hwnd: usize) -> bool;
     fn get_parent(&self, hwnd: usize) -> usize;
     fn get_owner(&self, hwnd: usize) -> usize;
+    fn no_activate(&self, _hwnd: usize) -> bool {
+        false
+    }
     fn has_balloon_styles(&self, _hwnd: usize) -> bool {
         false
     }

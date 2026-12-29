@@ -43,7 +43,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetGUIThreadInfo, GetParent, GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
     GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PeekMessageW,
     PostMessageW, SendMessageTimeoutW, SetForegroundWindow, ShowWindowAsync, WindowFromPoint,
-    GWL_STYLE, GWL_EXSTYLE, WS_POPUP, WS_VISIBLE, WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW, WS_EX_LAYERED,
+    GWL_STYLE, GWL_EXSTYLE, WS_POPUP, WS_VISIBLE, WS_CLIPSIBLINGS, WS_EX_TOOLWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     GA_ROOT, GUITHREADINFO, GW_OWNER, MSG, PM_NOREMOVE, SMTO_ABORTIFHUNG, SMTO_BLOCK,
     SMTO_ERRORONEXIT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
@@ -237,6 +237,10 @@ impl Win32Api for Win32Live {
 
     fn get_owner(&self, hwnd: usize) -> usize {
         unsafe { GetWindow(hwnd as HWND, GW_OWNER) as usize }
+    }
+
+    fn no_activate(&self, hwnd: usize) -> bool {
+        unsafe { GetWindowLongW(hwnd as HWND, GWL_EXSTYLE) as u32 & WS_EX_NOACTIVATE != 0 }
     }
 
     fn has_balloon_styles(&self, hwnd: usize) -> bool {

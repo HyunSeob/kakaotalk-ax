@@ -13,14 +13,15 @@ pub fn create_live_backend() -> Box<dyn KakaoBackend> {
 pub fn create_live_backend() -> Box<dyn KakaoBackend> {
     use std::sync::Arc;
     use crate::win32_clipboard::Clipboard;
-    use crate::win32_engine::WindowsAx;
+    use crate::win32_dispatch::WindowsDispatchBackend;
+    use crate::win32_uia::LiveUia;
     use crate::win32_live::{LiveClipboardSys, Win32Live};
     use crate::win32_ocr::WinRtOcr;
 
     let api = Arc::new(Win32Live::new());
     let clipboard = Arc::new(Clipboard::new(Arc::clone(&api), LiveClipboardSys));
     let ocr = Arc::new(WinRtOcr::new());
-    Box::new(WindowsAx::new(api, clipboard, ocr))
+    Box::new(WindowsDispatchBackend::new(api, clipboard, ocr, Arc::new(LiveUia)))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]

@@ -56,7 +56,7 @@ fn compact_ws(value: &str) -> String {
     value.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
-fn response(status: &str, source: &str, extra: Map<String, Value>) -> Value {
+pub(crate) fn response(status: &str, source: &str, extra: Map<String, Value>) -> Value {
     let mut out = Map::new();
     out.insert("status".to_string(), json!(status));
     out.insert("source".to_string(), json!(source));
@@ -67,7 +67,7 @@ fn response(status: &str, source: &str, extra: Map<String, Value>) -> Value {
     Value::Object(out)
 }
 
-fn blocked_response(source: &str, reason: &str) -> Value {
+pub(crate) fn blocked_response(source: &str, reason: &str) -> Value {
     let mut m = Map::new();
     m.insert("reason".to_string(), json!(reason));
     response("blocked", source, m)
@@ -166,7 +166,7 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> WindowsAx<A, C, O> {
         Ok(out)
     }
 
-    pub fn app(&self, ready: bool) -> Result<AppInfo> {
+    pub(crate) fn candidates(&self) -> Result<Vec<AppInfo>> {
         let mut matches = Vec::new();
         let mut processes: HashMap<u32, (String, u64)> = HashMap::new();
         for hwnd in self.api.handles(None) {
@@ -209,6 +209,11 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> WindowsAx<A, C, O> {
                 locked,
             });
         }
+        Ok(matches)
+    }
+
+    pub fn app(&self, ready: bool) -> Result<AppInfo> {
+        let matches = self.candidates()?;
         if matches.is_empty() {
             return Err(KaxError::blocked("app_not_running"));
         }
@@ -1130,7 +1135,7 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> WindowsAx<A, C, O> {
         }
     }
 
-    fn run_desktop<F>(&self, source: &str, f: F) -> Result<Value>
+    pub(crate) fn run_desktop<F>(&self, source: &str, f: F) -> Result<Value>
     where
         F: FnOnce() -> Result<Value>,
     {
@@ -1636,14 +1641,193 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> KakaoBackend for Window
         offset: i64,
         snapshot_id: &str,
     ) -> Result<Value> {
-        validate_win_text(validate_title(window_title)?)?;
-        validate_integer(limit, "limit", 1, 500)?;
-        validate_integer(offset, "offset", 0, 1000)?;
-        validate_snapshot_id_win32(snapshot_id, offset > 0)?;
+        self.windows_read_messages(window_title, limit, offset, snapshot_id)
+    }
 
-        self.run_desktop(CLIPBOARD_SOURCE, || {
-            let chat = self.exact_chat(&self.app(true)?, window_title, false)?.unwrap();
-            let (actual, all_rows, elapsed) = self.snapshot(&chat, None)?;
+    fn read_many(
+        &self,
+        window_titles: &[String],
+        limit: i64,
+        open_if_needed: bool,
+        close_after: bool,
+        max_workers: i64,
+    ) -> Result<Value> {
+        self.windows_read_many(window_titles, limit, open_if_needed, close_after, max_workers)
+    }
+
+    fn load_more(&self, window_title: &str, pages: i64) -> Result<Value> {
+        self.windows_load_more(window_title, pages)
+    }
+
+    fn search_messages(
+        &self,
+        window_title: &str,
+        query: &str,
+        limit: i64,
+        load_pages: i64,
+        case_sensitive: bool,
+        use_app_search: bool,
+        max_steps: i64,
+        context_rows: i64,
+    ) -> Result<Value> {
+        self.windows_search_messages(window_title, query, limit, load_pages, case_sensitive, use_app_search, max_steps, context_rows)
+    }
+
+    fn close_search(&self, window_title: &str) -> Result<Value> {
+        validate_win_text(validate_title(window_title)?)?;
+        self.run_desktop(WIN32_SOURCE, || {
+            let chat = self.current(window_title)?;
+            if !self.search_active(&chat) {
+                let mut m = Map::new();
+                m.insert("windowTitle".to_string(), json!(chat.name));
+                m.insert("alreadyClosed".to_string(), json!(true));
+                return Ok(response("ok", WIN32_SOURCE, m));
+            }
+            let search = chat.search.unwrap();
+            ForegroundGuard::with_activated(self.api.as_ref(), chat.hwnd, |guard| {
+                let draft = self.api.control_text(chat.composer)?;
+                let (_, top, _, bottom) = self.api.rect(search, false)?;
+                let (_, y) = self.api.point(chat.hwnd, 0, (top + bottom) / 2, false)?;
+                let (_, _, width, _) = self.api.rect(chat.hwnd, true)?;
+                guard.click(chat.hwnd, width - self.scale(chat.hwnd, 23), y)?;
+                if !until_bool(|| !self.search_active(&chat), 0.7, 0.025) {
+                    return Err(KaxError::blocked("search_close_not_observed"));
+                }
+                if !draft.is_empty()
+                    && !PLACEHOLDERS.contains(&draft.as_str())
+                    && self.api.control_text(chat.composer)? != draft
+                {
+                    return Err(KaxError::blocked("composer_changed"));
+                }
+                Ok(())
+            })?;
+            let mut m = Map::new();
+            m.insert("windowTitle".to_string(), json!(chat.name));
+            m.insert("alreadyClosed".to_string(), json!(false));
+            Ok(response("ok", WIN32_SOURCE, m))
+        })
+    }
+
+    fn read_attachment(
+        &self,
+        window_title: &str,
+        row_index: i64,
+        snapshot_id: &str,
+        output_path: Option<&str>,
+        ocr: bool,
+    ) -> Result<Value> {
+        self.windows_read_attachment(window_title, row_index, snapshot_id, output_path, ocr)
+    }
+
+    fn send_message(
+        &self,
+        window_title: &str,
+        text: &str,
+        operation_id: &str,
+        wait_seconds: f64,
+        require_self: bool,
+    ) -> Result<Value> {
+        validate_win_text(validate_title(window_title)?)?;
+        validate_win_text(text)?;
+        self.run_desktop(WIN32_SOURCE, || {
+            let adapter = WindowsSendAdapter { win: self };
+            SendEngine::new(&adapter).send(
+                window_title,
+                text,
+                operation_id,
+                wait_seconds,
+                require_self,
+            )
+        })
+    }
+
+    fn send_result(&self, operation_id: &str, wait_seconds: f64) -> Result<Value> {
+        self.run_desktop(WIN32_SOURCE, || {
+            let adapter = WindowsSendAdapter { win: self };
+            SendEngine::new(&adapter).result(operation_id, wait_seconds)
+        })
+    }
+}
+
+pub(crate) fn validate_read_messages(window_title: &str, limit: i64, offset: i64, snapshot_id: &str) -> Result<()> {
+    validate_win_text(validate_title(window_title)?)?;
+    validate_integer(limit, "limit", 1, 500)?;
+    validate_integer(offset, "offset", 0, 1000)?;
+    validate_snapshot_id_win32(snapshot_id, offset > 0)?;
+    Ok(())
+}
+
+pub(crate) fn validate_read_many(window_titles: &[String], limit: i64, max_workers: i64) -> Result<()> {
+    if window_titles.is_empty() || window_titles.len() > 20 {
+        return Err(KaxError::validation(
+            "window_titles must contain 1..20 exact titles",
+        ));
+    }
+    let mut seen = HashSet::new();
+    for name in window_titles {
+        validate_win_text(validate_title(name)?)?;
+        if !seen.insert(name.as_str()) {
+            return Err(KaxError::validation(
+                "Duplicate window_titles are not allowed",
+            ));
+        }
+    }
+    validate_integer(limit, "limit", 1, 500)?;
+    validate_integer(max_workers, "max_workers", 1, 4)?;
+    Ok(())
+}
+
+pub(crate) fn validate_load_more(window_title: &str, pages: i64) -> Result<()> {
+    validate_win_text(validate_title(window_title)?)?;
+    validate_integer(pages, "pages", 1, 10)?;
+    Ok(())
+}
+
+pub(crate) fn validate_search_messages(window_title: &str, query: &str, limit: i64, load_pages: i64, max_steps: i64, context_rows: i64) -> Result<()> {
+    validate_win_text(validate_title(window_title)?)?;
+    validate_win_text(validate_query_text(query, false)?)?;
+    validate_integer(limit, "limit", 1, 500)?;
+    validate_integer(load_pages, "load_pages", 0, 10)?;
+    validate_integer(max_steps, "max_steps", 1, 50)?;
+    validate_integer(context_rows, "context_rows", 0, 10)?;
+    Ok(())
+}
+
+pub(crate) fn validate_read_attachment(window_title: &str, row_index: i64, snapshot_id: &str, output_path: Option<&str>) -> Result<()> {
+    validate_win_text(validate_title(window_title)?)?;
+    validate_integer(row_index, "row_index", 0, 1_000_000)?;
+    validate_snapshot_id_win32(snapshot_id, true)?;
+    validate_output_path(output_path)?;
+    Ok(())
+}
+
+// Keep pagination, batch cleanup, search coverage and attachment export
+// identical for the HWND and Qt drivers. Only the desktop actions differ.
+pub(crate) trait WindowsOperations: KakaoBackend {
+    type Api: Win32Api;
+    type Clipboard: ClipboardBackend<Self::Api>;
+    type Ocr: OcrBackend;
+    const SOURCE: &'static str;
+    fn win(&self) -> &WindowsAx<Self::Api, Self::Clipboard, Self::Ocr>;
+    fn current(&self, name: &str) -> Result<ChatInfo>;
+    fn close_bound(&self, chat: &ChatInfo) -> Result<()>;
+    fn step(&self, action: &str, title: &str, query: &str) -> Result<Value>;
+    fn copy_snapshot(&self, chat: &ChatInfo, guard: Option<&mut ForegroundGuard<'_, Self::Api>>)
+        -> Result<(String, Vec<Value>, f64)>;
+    fn locate(&self, chat: &ChatInfo, guard: &mut ForegroundGuard<'_, Self::Api>, rows: &[Value], index: usize)
+        -> Result<(crate::win32_image::Frame, bool)>;
+
+    fn windows_read_messages(
+        &self,
+        window_title: &str,
+        limit: i64,
+        offset: i64,
+        snapshot_id: &str,
+    ) -> Result<Value> {
+        validate_read_messages(window_title, limit, offset, snapshot_id)?;
+        self.win().run_desktop(CLIPBOARD_SOURCE, || {
+            let chat = self.current(window_title)?;
+            let (actual, all_rows, elapsed) = self.copy_snapshot(&chat, None)?;
             if !snapshot_id.is_empty() && snapshot_id != actual {
                 let mut m = Map::new();
                 m.insert(
@@ -1715,7 +1899,7 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> KakaoBackend for Window
         })
     }
 
-    fn read_many(
+    fn windows_read_many(
         &self,
         window_titles: &[String],
         limit: i64,
@@ -1723,24 +1907,8 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> KakaoBackend for Window
         close_after: bool,
         max_workers: i64,
     ) -> Result<Value> {
-        if window_titles.is_empty() || window_titles.len() > 20 {
-            return Err(KaxError::validation(
-                "window_titles must contain 1..20 exact titles",
-            ));
-        }
-        let mut seen = HashSet::new();
-        for name in window_titles {
-            validate_win_text(validate_title(name)?)?;
-            if !seen.insert(name.as_str()) {
-                return Err(KaxError::validation(
-                    "Duplicate window_titles are not allowed",
-                ));
-            }
-        }
-        validate_integer(limit, "limit", 1, 500)?;
-        validate_integer(max_workers, "max_workers", 1, 4)?;
-
-        self.run_desktop(CLIPBOARD_SOURCE, || {
+        validate_read_many(window_titles, limit, max_workers)?;
+        self.win().run_desktop(CLIPBOARD_SOURCE, || {
             let started = Instant::now();
             let mut items = Vec::new();
             let mut opened: Vec<ChatInfo> = Vec::new();
@@ -1758,9 +1926,7 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> KakaoBackend for Window
                         return Ok(open_res);
                     }
                     if open_res.get("alreadyOpen").and_then(|v| v.as_bool()) != Some(true) {
-                        if let Some(c) = self.exact_chat(&self.app(false)?, name, false)? {
-                            opened.push(c);
-                        }
+                        opened.push(self.current(name)?);
                     }
                     self.read_messages(name, limit, 0, "")
                 })();
@@ -1785,24 +1951,24 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> KakaoBackend for Window
 
             if close_after {
                 for chat in opened.iter().rev() {
-                    match self.close_chat(chat) {
+                    match self.close_bound(chat) {
                         Ok(()) => {
                             let mut m = Map::new();
                             m.insert("windowTitle".to_string(), json!(chat.name));
                             m.insert("alreadyClosed".to_string(), json!(false));
-                            cleanup.push(response("ok", WIN32_SOURCE, m));
+                            cleanup.push(response("ok", Self::SOURCE, m));
                         }
                         Err(KaxError::Blocked(r)) => {
                             let mut m = Map::new();
                             m.insert("reason".to_string(), json!(r));
                             m.insert("windowTitle".to_string(), json!(chat.name));
-                            cleanup.push(response("blocked", WIN32_SOURCE, m));
+                            cleanup.push(response("blocked", Self::SOURCE, m));
                         }
                         Err(e) => {
                             let mut m = Map::new();
                             m.insert("errorType".to_string(), json!(e.error_type()));
                             m.insert("windowTitle".to_string(), json!(chat.name));
-                            cleanup.push(response("failed", WIN32_SOURCE, m));
+                            cleanup.push(response("failed", Self::SOURCE, m));
                         }
                     }
                 }
@@ -1839,22 +2005,21 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> KakaoBackend for Window
         })
     }
 
-    fn load_more(&self, window_title: &str, pages: i64) -> Result<Value> {
-        validate_win_text(validate_title(window_title)?)?;
-        validate_integer(pages, "pages", 1, 10)?;
-        self.run_desktop(CLIPBOARD_SOURCE, || {
+    fn windows_load_more(&self, window_title: &str, pages: i64) -> Result<Value> {
+        validate_load_more(window_title, pages)?;
+        self.win().run_desktop(CLIPBOARD_SOURCE, || {
             load_more_impl(
                 CLIPBOARD_SOURCE,
                 window_title,
                 pages,
                 LoadProbe::FullRead,
                 || self.read_messages(window_title, 500, 0, ""),
-                || self.control_step("load_older", window_title, ""),
+                || self.step("load_older", window_title, ""),
             )
         })
     }
 
-    fn search_messages(
+    fn windows_search_messages(
         &self,
         window_title: &str,
         query: &str,
@@ -1865,14 +2030,8 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> KakaoBackend for Window
         max_steps: i64,
         context_rows: i64,
     ) -> Result<Value> {
-        validate_win_text(validate_title(window_title)?)?;
-        validate_win_text(validate_query_text(query, false)?)?;
-        validate_integer(limit, "limit", 1, 500)?;
-        validate_integer(load_pages, "load_pages", 0, 10)?;
-        validate_integer(max_steps, "max_steps", 1, 50)?;
-        validate_integer(context_rows, "context_rows", 0, 10)?;
-
-        self.run_desktop(CLIPBOARD_SOURCE, || {
+        validate_search_messages(window_title, query, limit, load_pages, max_steps, context_rows)?;
+        self.win().run_desktop(CLIPBOARD_SOURCE, || {
             let mut result = search_messages_impl(
                 CLIPBOARD_SOURCE,
                 window_title,
@@ -1887,7 +2046,7 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> KakaoBackend for Window
                 || self.open_room(window_title, false),
                 |p| self.load_more(window_title, p),
                 |offset, snap| self.read_messages(window_title, 500, offset, snap),
-                |action| self.control_step(action, window_title, query),
+                |action| self.step(action, window_title, query),
             )?;
             let items_empty = result
                 .get("items")
@@ -1915,42 +2074,7 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> KakaoBackend for Window
         })
     }
 
-    fn close_search(&self, window_title: &str) -> Result<Value> {
-        validate_win_text(validate_title(window_title)?)?;
-        self.run_desktop(WIN32_SOURCE, || {
-            let chat = self.exact_chat(&self.app(true)?, window_title, false)?.unwrap();
-            if !self.search_active(&chat) {
-                let mut m = Map::new();
-                m.insert("windowTitle".to_string(), json!(chat.name));
-                m.insert("alreadyClosed".to_string(), json!(true));
-                return Ok(response("ok", WIN32_SOURCE, m));
-            }
-            let search = chat.search.unwrap();
-            ForegroundGuard::with_activated(self.api.as_ref(), chat.hwnd, |guard| {
-                let draft = self.api.control_text(chat.composer)?;
-                let (_, top, _, bottom) = self.api.rect(search, false)?;
-                let (_, y) = self.api.point(chat.hwnd, 0, (top + bottom) / 2, false)?;
-                let (_, _, width, _) = self.api.rect(chat.hwnd, true)?;
-                guard.click(chat.hwnd, width - self.scale(chat.hwnd, 23), y)?;
-                if !until_bool(|| !self.search_active(&chat), 0.7, 0.025) {
-                    return Err(KaxError::blocked("search_close_not_observed"));
-                }
-                if !draft.is_empty()
-                    && !PLACEHOLDERS.contains(&draft.as_str())
-                    && self.api.control_text(chat.composer)? != draft
-                {
-                    return Err(KaxError::blocked("composer_changed"));
-                }
-                Ok(())
-            })?;
-            let mut m = Map::new();
-            m.insert("windowTitle".to_string(), json!(chat.name));
-            m.insert("alreadyClosed".to_string(), json!(false));
-            Ok(response("ok", WIN32_SOURCE, m))
-        })
-    }
-
-    fn read_attachment(
+    fn windows_read_attachment(
         &self,
         window_title: &str,
         row_index: i64,
@@ -1958,29 +2082,25 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> KakaoBackend for Window
         output_path: Option<&str>,
         ocr: bool,
     ) -> Result<Value> {
-        validate_win_text(validate_title(window_title)?)?;
-        validate_integer(row_index, "row_index", 0, 1_000_000)?;
-        validate_snapshot_id_win32(snapshot_id, true)?;
-        validate_output_path(output_path)?;
-
-        self.run_desktop(WIN32_SOURCE, || {
-            let chat = self.exact_chat(&self.app(true)?, window_title, false)?.unwrap();
+        validate_read_attachment(window_title, row_index, snapshot_id, output_path)?;
+        self.win().run_desktop(Self::SOURCE, || {
+            let chat = self.current(window_title)?;
             enum LocateOutcome {
                 Found(crate::win32_image::Frame, bool),
                 SnapshotChanged(Value),
             }
             let (image, restored) = match ForegroundGuard::with_activated(
-                self.api.as_ref(),
+                self.win().api.as_ref(),
                 chat.hwnd,
                 |guard| {
-                    let (current, rows, _) = self.snapshot(&chat, Some(guard))?;
+                    let (current, rows, _) = self.copy_snapshot(&chat, Some(guard))?;
                     if current != snapshot_id {
                         let mut m = Map::new();
                         m.insert("reason".to_string(), json!("Read the attachment row again"));
                         m.insert("snapshotId".to_string(), json!(current));
                         return Ok(LocateOutcome::SnapshotChanged(response(
                             "snapshot_changed",
-                            WIN32_SOURCE,
+                            Self::SOURCE,
                             m,
                         )));
                     }
@@ -1997,20 +2117,15 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> KakaoBackend for Window
                     if !has_image {
                         return Err(KaxError::blocked("attachment_row_required"));
                     }
-                    let host = WinPhotoHost {
-                        win: self,
-                        chat: &chat,
-                    };
-                    let (img, rest) =
-                        PhotoLocator::new(&host, guard, &rows, row_index as usize).locate()?;
-                    let (current_after, _, _) = self.snapshot(&chat, Some(guard))?;
+                    let (img, rest) = self.locate(&chat, guard, &rows, row_index as usize)?;
+                    let (current_after, _, _) = self.copy_snapshot(&chat, Some(guard))?;
                     if current_after != snapshot_id {
                         let mut m = Map::new();
                         m.insert("reason".to_string(), json!("Read the attachment row again"));
                         m.insert("snapshotId".to_string(), json!(current_after));
                         return Ok(LocateOutcome::SnapshotChanged(response(
                             "snapshot_changed",
-                            WIN32_SOURCE,
+                            Self::SOURCE,
                             m,
                         )));
                     }
@@ -2023,7 +2138,7 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> KakaoBackend for Window
 
             let mut m = Map::new();
             if ocr {
-                let lines = self.ocr.recognize("ko", &image)?;
+                let lines = self.win().ocr.recognize("ko", &image)?;
                 let joined = lines
                     .into_iter()
                     .map(|l| l.text)
@@ -2045,36 +2160,31 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> KakaoBackend for Window
             m.insert("height".to_string(), json!(image.height));
             m.insert("scrollRestored".to_string(), json!(restored));
             m.insert("ocrPerformed".to_string(), json!(ocr));
-            Ok(response("ok", WIN32_SOURCE, m))
+            Ok(response("ok", Self::SOURCE, m))
         })
     }
+}
 
-    fn send_message(
-        &self,
-        window_title: &str,
-        text: &str,
-        operation_id: &str,
-        wait_seconds: f64,
-        require_self: bool,
-    ) -> Result<Value> {
-        validate_win_text(validate_title(window_title)?)?;
-        validate_win_text(text)?;
-        self.run_desktop(WIN32_SOURCE, || {
-            let adapter = WindowsSendAdapter { win: self };
-            SendEngine::new(&adapter).send(
-                window_title,
-                text,
-                operation_id,
-                wait_seconds,
-                require_self,
-            )
-        })
+impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend> WindowsOperations for WindowsAx<A, C, O> {
+    type Api = A;
+    type Clipboard = C;
+    type Ocr = O;
+    const SOURCE: &'static str = WIN32_SOURCE;
+    fn win(&self) -> &Self { self }
+    fn current(&self, name: &str) -> Result<ChatInfo> {
+        Ok(self.exact_chat(&self.app(true)?, name, false)?.unwrap())
     }
-
-    fn send_result(&self, operation_id: &str, wait_seconds: f64) -> Result<Value> {
-        self.run_desktop(WIN32_SOURCE, || {
-            let adapter = WindowsSendAdapter { win: self };
-            SendEngine::new(&adapter).result(operation_id, wait_seconds)
-        })
+    fn close_bound(&self, chat: &ChatInfo) -> Result<()> { self.close_chat(chat) }
+    fn step(&self, action: &str, title: &str, query: &str) -> Result<Value> {
+        self.control_step(action, title, query)
+    }
+    fn copy_snapshot(&self, chat: &ChatInfo, guard: Option<&mut ForegroundGuard<'_, A>>)
+        -> Result<(String, Vec<Value>, f64)> {
+        self.snapshot(chat, guard)
+    }
+    fn locate(&self, chat: &ChatInfo, guard: &mut ForegroundGuard<'_, A>, rows: &[Value], index: usize)
+        -> Result<(crate::win32_image::Frame, bool)> {
+        let host = WinPhotoHost { win: self, chat };
+        PhotoLocator::new(&host, guard, rows, index).locate()
     }
 }

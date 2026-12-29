@@ -1,7 +1,7 @@
 # 카카오톡 네이티브 헬퍼 API (`kax`)
 
 단일 네이티브 바이너리 `kax`가 제공하는 **18개 AX 도구**의 전체 스펙, 옵션, 반환 필드, 오류(`reason`) 코드 레퍼런스입니다.
-macOS에서는 Accessibility(AX)·ScreenCaptureKit·Vision OCR을, Windows에서는 Win32·클립보드·WinRT OCR을 직접 호출합니다.
+macOS에서는 Accessibility(AX)·ScreenCaptureKit·Vision OCR을, Windows에서는 Win32·UI Automation·클립보드·WinRT OCR을 직접 호출합니다.
 
 ---
 
@@ -77,7 +77,7 @@ kax ax-call METHOD --args-file /absolute/path/arguments.json
   - `open_room`(및 내부 호출하는 `read_many`·`search_messages`)이 방 검색을 사용한 뒤에는 원래 열림 상태와 검색어로 복원합니다(`roomSearchWasOpen`, `roomSearchRestored`는 열림 상태와 검색어가 모두 같을 때 `true`).
   - 방 검색 결과가 화면에 보이는 행보다 많으면(예: 이름 없는 단체방 `A, B`) 결과 목록을 끝까지 스크롤해 정확히 일치하는 방이 하나일 때만 그 행을 보이게 하여 열고 스크롤을 되돌립니다(`roomSearchScroll`에 읽은 수와 연 행 번호 기록).
   - 오류: `target_room_name_ambiguous`(동명 2개 이상), `room_search_results_incomplete`, `room_list_moved_by_user`(대기 중 사용자 스크롤; 현재 위치나 이동 위치를 못 읽은 경우 되돌리지 않고 `roomRowScrollRestored: false`).
-- **Windows 목록 탐색**: `PrintWindow` + 한국어 내장 OCR로 방 이름·미리보기를 읽습니다. 각 항목은 `rowIndex`, `textExact: false`, `source: "windows_ocr"`, 빨간 배지 픽셀 기반 `unread`·`isSelf`를 제공합니다. 방을 열지 않으므로 읽음(`1`) 처리가 발생하지 않습니다.
+- **Windows 목록 탐색**은 26.11 이상에서 Qt 6의 UI Automation(`windows_uia`), 26.10 이하에서 `PrintWindow`와 한국어 OCR(`windows_ocr`)을 사용합니다. 두 버전 모두 `rowIndex`, `textExact: false`, `unread`, `isSelf`를 제공합니다. Qt 목록은 접근성 이름을 분리하므로 쉼표가 들어간 방 이름과 미리보기, 읽지 않은 메시지 표시가 부정확할 수 있습니다. 방을 열지 않으므로 읽음(`1`) 처리가 발생하지 않습니다.
 
 ### `open_room` · `close_room`
 - **이름·종류 매칭 (macOS)**:
@@ -193,7 +193,7 @@ kax ax-call METHOD --args-file /absolute/path/arguments.json
 ### `read_attachment`
 - `read_messages`(기본 `from="newest"`)에서 얻은 `kind: "attachment"` 행의 `rowIndex`와 최신 `snapshotId`로 사진 영역을 PNG(`imagePath`, MCP는 이미지 콘텐츠 포함)로 반환합니다.
 - 기본값은 `ocr=false`이며 텍스트 추출이 필요할 때만 `ocr=true`를 지정합니다. `output_path` 미지정 시 임시 PNG가 생성되며, 지정 시 존재하지 않는 절대 경로여야 합니다.
-- macOS 14.2+ 및 화면 기록 권한이 필요합니다. Windows는 `PrintWindow`로 캡처하며 필요 시 스크롤 후 가능한 범위에서 위치를 복원합니다.
+- macOS 14.2+ 및 화면 기록 권한이 필요합니다. Windows는 `PrintWindow`로 캡처합니다. 구버전은 필요 시 스크롤 후 가능한 범위에서 위치를 복원합니다. Qt 6에서는 현재 화면의 사진과 복사한 첨부 행을 고유하게 연결할 수 있을 때만 저장하며, 위치를 확인할 수 없으면 `attachment_position_not_verified`로 중단합니다.
 
 ### `search_messages` · `close_search`
 - `use_app_search=true`(기본): 대화창 내 앱 검색의 이전 결과를 최대 `max_steps`(1~50)회 방문하며 주변 `context_rows`(0~10)행과 함께 반환합니다. `load_pages`(0~10)를 주면 검색 전 이전 대화를 먼저 요청합니다(`historyLoad`에 단계별 행 수 포함).

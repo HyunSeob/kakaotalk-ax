@@ -9,7 +9,7 @@
 
 macOS와 Windows의 공식 카카오톡 앱에서 채팅방 탐색, 본문·사진 읽기, 검색, 메시지 전송을 제공하는 단일 네이티브 바이너리(`kax`) CLI·MCP 서버입니다.
 
-`kax` 실행 파일 하나로 macOS에서는 Accessibility(AX)·ScreenCaptureKit·Vision OCR을, Windows에서는 Win32 API·WinRT OCR을 직접 호출합니다. Python, Xcode, Rust 도구 체인 설치가 필요하지 않으며, 카카오톡 DB·프로세스 메모리·네트워크 데이터에는 접근하지 않습니다.
+`kax` 실행 파일 하나로 macOS에서는 Accessibility(AX)·ScreenCaptureKit·Vision OCR을, Windows에서는 Win32 API·UI Automation(UIA)·WinRT OCR을 직접 호출합니다. Python, Xcode, Rust 도구 체인 설치가 필요하지 않으며, 카카오톡 DB·프로세스 메모리·네트워크 데이터에는 접근하지 않습니다.
 
 ## 설치
 
@@ -36,7 +36,9 @@ kax status
 
 ### Windows (x64)
 
-Windows 10/11과 같은 데스크톱 세션에서 실행 중인 공식 카카오톡 PC가 필요합니다. 방 목록 탐색과 사진 OCR을 위해 Windows 설정에서 **한국어 언어팩의 광학 문자 인식**을 설치하세요.
+Windows 10/11과 같은 데스크톱 세션에서 실행 중인 공식 카카오톡 PC가 필요합니다. 카카오톡 26.11 이상(`KakaoTalkUI.exe`, Qt 6)은 UI Automation으로 방 목록을 읽습니다. 26.10 이하(`KakaoTalk.exe`)의 목록 탐색과 두 버전의 사진 OCR에는 Windows 설정에서 **한국어 언어팩의 광학 문자 인식**을 설치하세요.
+
+두 버전이 함께 실행되면 명령마다 로그인 상태와 메인 창 표시 여부를 확인합니다. 사용할 수 있는 메인 창이 둘이면 `app_window_ambiguous`로 중단합니다.
 
 ```powershell
 irm https://raw.githubusercontent.com/hyunseob/kakaotalk-ax/main/install.ps1 | iex
@@ -124,7 +126,7 @@ kax ax-call send_result --args-file /absolute/path/result.json
 - **읽기 범위와 페이지네이션**: 기본 `read_messages`는 최신 최대 1000행 스냅샷에서 `limit`(1~500)행씩 반환합니다. 다음 페이지는 `nextOffset`과 `snapshotId`를 넘기고 `snapshot_changed`면 첫 페이지부터 다시 읽으세요. macOS에서는 `from="oldest"`로 1000행 제한 없이 순차 읽기도 가능합니다.
 - **이전 대화와 검색**: `load_more`와 `search_messages`는 제한된 UI 탐색이며 전체 과거 기록의 완전성을 보장하지 않습니다(`historyComplete: false`, `endOfHistory: null`). `search_messages`는 macOS에서 최신 5000행까지 읽어 검색합니다.
 - **macOS UI 복원과 시트 처리**: 방 검색·폴더 전환·친구 검색·스크롤은 종료 시 원래 상태로 되돌립니다. 대화창에 안내 시트가 떠 있으면 도구가 임의로 누르지 않고 `modal_dialog_present`로 멈추며, 필요 시 `close_room(dismiss_modal=...)`으로만 해제합니다.
-- **Windows 목록과 클립보드**: Windows의 `rooms`·`search_rooms`는 방을 열지 않고 `PrintWindow` + 한국어 OCR로 읽어 `textExact: false`입니다. 본문 읽기와 전송은 클립보드·포커스를 잠시 사용한 뒤 원상 복원합니다.
+- **Windows 목록과 클립보드**: Windows의 `rooms`·`search_rooms`는 방을 열지 않고 UIA 또는 OCR로 이름과 미리보기를 읽습니다. 목록은 `textExact: false`이며 대상은 열린 창의 원문 제목으로 확인합니다. 본문 읽기와 전송은 클립보드·포커스를 잠시 사용한 뒤 원상 복원합니다.
 - **macOS 시간 한도 환경변수**: `KAX_READ_TIMEOUT_SECS`(기본 8초, 읽기 정지 감지)와 `KAX_CALL_TIMEOUT_SECS`(기본 120초, 호출 전체 한도)로 조정할 수 있습니다. 화면 밖 행은 AX 셀 생성 비용으로 행당 수십 ms가 걸립니다.
 
 세부 동작(방 종류 접두어, 단방향 채널 창, 메시지 메타데이터, `load_more` 옵션, `friends`/`open_friend_chat`/`friend_avatar` 규칙, 모든 `reason` 오류 코드)은 **[AX API 레퍼런스](skills/kakaotalk-ax/references/ax-api.md)**에 정리되어 있습니다.
@@ -135,7 +137,7 @@ kax ax-call send_result --args-file /absolute/path/result.json
 cargo test
 ```
 
-단위 테스트에는 로그인된 앱이 필요하지 않습니다. 모의 Win32·클립보드, 합성 접근성 트리, 저널 이전 테스트로 양쪽 OS의 동작을 검증합니다.
+단위 테스트에는 로그인된 앱이 필요하지 않습니다. 모의 Win32·UIA·클립보드, 합성 접근성 트리, 저널 이전 테스트로 양쪽 OS의 동작을 검증합니다.
 
 ## 라이선스
 
