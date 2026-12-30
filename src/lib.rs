@@ -19,3 +19,6 @@ pub mod win32_live;
 #[cfg(target_os = "windows")]
 pub mod win32_ocr;
 pub mod win32_rows;
+pub mod win32_uia;
+pub mod win32_dispatch;
+pub mod win32_qt_engine;

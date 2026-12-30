@@ -93,7 +93,7 @@ impl AxMethod {
 enum Command {
     /// Serve the AX tools over MCP stdio
     Mcp,
-    /// Verify platform readiness (Windows OCR/app check; native macOS binary is pre-built)
+    /// Verify platform readiness (Windows app and legacy OCR check; native macOS binary is pre-built)
     Build {
         #[arg(long, value_enum, default_value = "send")]
         kind: BuildKind,

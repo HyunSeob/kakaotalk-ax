@@ -20,11 +20,11 @@ pub const SERVER_NAME: &str = "kakaotalk-ax";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub const SERVER_INSTRUCTIONS: &str = concat!(
-    "카카오톡은 macOS AX와 Windows Win32 네이티브 헬퍼에서 같은 kakaotalk_ax_* 도구를 사용합니다. ",
+    "카카오톡은 macOS AX와 Windows Win32·UIA 네이티브 헬퍼에서 같은 kakaotalk_ax_* 도구를 사용합니다. ",
     "방 열기·닫기·읽기·일괄 조회·검색·이전 대화 요청·전송을 지원합니다. ",
     "여러 방은 kakaotalk_ax_read_many를 사용하세요. macOS는 병렬, Windows는 순차 조회합니다. ",
     "읽기는 정확한 제목의 열린 방에서 앱이 내보낸 행을 대상으로 합니다. 다음 페이지에 snapshotId를 전달하세요. ",
-    "Windows 방 목록은 읽음 처리 없이 캡처한 OCR 결과입니다. 정확한 원문 제목은 열린 창에서 확인하세요. ",
+    "Windows 방 목록은 UIA 또는 OCR로 읽습니다. 정확한 원문 제목은 열린 창에서 확인하세요. ",
     "사용자가 명시적으로 요청한 방과 본문에만 전송하고 요청별 operation_id를 한 번 정해 재사용하세요. ",
     "Windows는 정확한 제목의 창이 이미 열려 있어야 전송하며, 두 플랫폼 모두 기존 초안을 보존합니다. ",
     "outcome_unknown이나 타임아웃이면 원래 ID로 kakaotalk_ax_send_result만 조회하고 재전송하지 마세요. ",
@@ -262,7 +262,7 @@ fn fastmcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "kakaotalk_ax_read_attachment",
-            "description": "열린 창의 이미지 첨부 영역을 PNG로 반환합니다.\n\nread의 최신 snapshotId/rowIndex가 필요합니다. macOS 14.2+ 및 화면 기록 권한이 필요합니다.\nWindows는 PrintWindow로 캡처합니다. 잠시 스크롤한 뒤 가능한 경우 위치를 복원합니다.\nimagePath의 이미지를 직접 보세요. output_path 미지정 시 임시 PNG입니다.\nocr=True일 때 로컬 Vision 또는 Windows 내장 OCR을 별도 필드로 제공합니다.\n",
+            "description": "열린 창의 이미지 첨부 영역을 PNG로 반환합니다.\n\nread의 최신 snapshotId/rowIndex가 필요합니다. macOS 14.2+ 및 화면 기록 권한이 필요합니다.\nWindows는 PrintWindow로 캡처합니다. Qt 6은 현재 보이는 사진만 지원합니다. 구버전은 스크롤 후 가능한 경우 위치를 복원합니다.\nimagePath의 이미지를 직접 보세요. output_path 미지정 시 임시 PNG입니다.\nocr=True일 때 로컬 Vision 또는 Windows 내장 OCR을 별도 필드로 제공합니다.\n",
             "inputSchema": {
                 "type": "object",
                 "title": "kakaotalk_ax_read_attachmentArguments",
@@ -280,7 +280,7 @@ fn fastmcp_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "kakaotalk_ax_rooms",
-            "description": "채팅 목록에서 보이는 방 이름·미리보기를 반환합니다. Windows는 OCR과 안 읽음/본인('나') 배지를 사용합니다.\n\nquery는 현재 노출된 이름에 대한 부분 문자열 필터입니다. 기본값은 모든 방의 완전한 목록이 아닙니다.\nmacOS에서 scroll=true면 채팅 목록을 맨 위부터 스크롤하며 최대 limit개(기본 300, 최대 1000)를 모은 뒤 원래 스크롤 위치로 되돌립니다. 그동안 목록이 화면에서 움직입니다. Windows는 scroll을 지원하지 않습니다.\nmacOS에서 folder(예: '안읽음')를 주면 그 채팅방 폴더로 바꿔 읽고 원래 폴더로 되돌립니다. 폴더 이름은 kakaotalk_ax_folders로 확인하세요. 각 항목에는 unread(안 읽은 수), memberCount, lastMessageTime, muted, pinned가 있습니다.\n목록과 검색은 방을 열지 않습니다. Windows OCR 결과는 textExact=false입니다.\n",
+            "description": "채팅 목록에서 보이는 방 이름·미리보기를 반환합니다. Windows는 Qt 6에서 UIA, 구버전에서 OCR과 배지를 사용합니다.\n\nquery는 현재 노출된 이름에 대한 부분 문자열 필터입니다. 기본값은 모든 방의 완전한 목록이 아닙니다.\nmacOS에서 scroll=true면 채팅 목록을 맨 위부터 스크롤하며 최대 limit개(기본 300, 최대 1000)를 모은 뒤 원래 스크롤 위치로 되돌립니다. 그동안 목록이 화면에서 움직입니다. Windows는 scroll을 지원하지 않습니다.\nmacOS에서 folder(예: '안읽음')를 주면 그 채팅방 폴더로 바꿔 읽고 원래 폴더로 되돌립니다. 폴더 이름은 kakaotalk_ax_folders로 확인하세요. 각 항목에는 unread(안 읽은 수), memberCount, lastMessageTime, muted, pinned가 있습니다.\n목록과 검색은 방을 열지 않습니다. Windows 목록은 textExact=false입니다.\n",
             "inputSchema": {
                 "type": "object",
                 "title": "kakaotalk_ax_roomsArguments",

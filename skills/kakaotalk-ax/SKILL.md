@@ -6,7 +6,7 @@ description: "카카오톡(카톡)의 방 열기·닫기·친구 목록 검색·
 # kakaotalk-ax
 
 앱 자동화는 설치된 `kax` 단일 네이티브 바이너리와 `kakaotalk_ax_*` MCP 도구를 사용한다.
-`kax`가 macOS의 Accessibility(AX)와 Windows의 Win32·WinRT 백엔드를 자동 선택한다.
+`kax`가 macOS의 Accessibility(AX)와 Windows의 Win32·UIA·WinRT 백엔드를 자동 선택한다.
 
 ## 실행
 
@@ -21,7 +21,7 @@ kax ax-call rooms --args-file /absolute/path/arguments.json
 kax ax-call send_message --args-file /absolute/path/request.json
 ```
 
-Windows에서도 같은 명령(`kax.exe` 또는 `kax`)을 사용한다. 채팅방 목록 탐색에 필요한 한국어 OCR 언어팩을 Windows 설정에서 설치한다.
+Windows에서도 같은 명령(`kax.exe` 또는 `kax`)을 사용한다. Qt 6(26.11 이상)은 UIA로 방을 찾는다. 구버전 목록 탐색과 사진 OCR에는 한국어 OCR 언어팩이 필요하다.
 전체 메서드·인자·반환 필드·오류 코드는 [AX API](references/ax-api.md)를 읽는다.
 
 ## 작업별 규칙
@@ -31,7 +31,7 @@ Windows에서도 같은 명령(`kax.exe` 또는 `kax`)을 사용한다. 채팅�
 - 정확한 방 이름으로 `kakaotalk_ax_open`을 호출한다. 앱의 방 검색은 `kakaotalk_ax_search_rooms`이며 빈 검색어는 해제다. 동명 방은 중단한다.
 - 안 읽은 방은 `kakaotalk_ax_rooms(folder="안읽음")`으로 고른다. 폴더 이름은 `kakaotalk_ax_folders`로 확인한다(macOS).
 - 단체방 대화상대는 방을 연 뒤 `kakaotalk_ax_members(window_title)`로 읽는다(macOS).
-- Windows 목록의 `windows_ocr` 이름과 미리보기는 탐색용이다. 열린 창의 원문 제목을 확인하고 사용한다.
+- Windows 목록의 `windows_ocr`·`windows_uia` 이름과 미리보기는 탐색용이다. 열린 창의 원문 제목을 확인하고 사용한다.
 - 채팅 목록에 방이 없는 친구(처음 1:1로 보내는 상대)는 `kakaotalk_ax_open`이 `room_not_in_exposed_list`로 멈춘다. 이때 macOS에서 `kakaotalk_ax_open_friend(friend_name)`(`kax ax-call open_friend_chat`)로 1:1 창을 연 뒤, 반환된 `windowTitle`로 바로 전송한다.
 - 친구의 정확한 표시 이름을 모르면 먼저 `kakaotalk_ax_friends(query)`(`kax ax-call friends`)로 앱 검색 결과를 보고(부분 일치·대소문자 무시, 예: `mj` → `* mj *`), 돌려받은 `name`을 그대로 넘긴다. `friend_not_found`면 `candidates`를 확인한다. 빈 `query`는 섹션이 있는 전체 목록이다(macOS).
 - 사람을 사진으로 확인해야 하면 `kakaotalk_ax_friend_avatar(friend_name)`(`kax ax-call friend_avatar`)의 PNG `imagePath`를 사용자에게 보여 주고 사용자가 판단하게 한다(목록 썸네일, 화면 기록 권한 필요). 사진만으로 대상이 맞다고 단정하지 않는다.

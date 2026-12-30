@@ -192,6 +192,26 @@ impl<'a, A: Win32Api> ForegroundGuard<'a, A> {
         res
     }
 
+    /// Qt Quick needs two distinct timestamps. Recheck the hit target
+    /// before the second click and restore the cursor only at the end.
+    pub fn double_click(&mut self, hwnd: usize, x: i32, y: i32) -> Result<()> {
+        let screen = self.visible_point(hwnd, x, y)?;
+        let position = self.api.cursor()?;
+        let result = (|| {
+            for _ in 0..2 {
+                if self.visible_point(hwnd, x, y)? != screen {
+                    return Err(KaxError::blocked("click_target_obscured"));
+                }
+                let stamp = self.input_stamp()?;
+                self.api.mouse_click(screen.0, screen.1, stamp)?;
+                std::thread::sleep(Duration::from_millis(65));
+            }
+            self.check()
+        })();
+        self.restore_cursor(position, screen);
+        result
+    }
+
     pub fn drag(
         &mut self,
         hwnd: usize,
