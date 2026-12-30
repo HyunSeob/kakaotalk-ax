@@ -71,22 +71,30 @@ fn send_button(nodes: &[Node]) -> Result<&Node> {
     )
 }
 fn self_chat(nodes: &[Node]) -> bool {
-    single(
+    let footer_top = nodes
+        .iter()
+        .find(|n| n.is(PANE, "ChatViewFooter") && !n.offscreen)
+        .map(|n| n.rect.1);
+    let Ok(profile) = single(
         nodes,
         |n| {
             n.is(BUTTON, "TalkProfile")
-                && named(
-                    n,
-                    &[
-                        "나와의 채팅, 채팅방 프로필",
-                        "Chat with Myself, Chatroom Profile",
-                        "Chat with Me, Chatroom Profile",
-                    ],
-                )
+                && !n.offscreen
+                && n.enabled
+                && footer_top.is_none_or(|top| n.rect.3 <= top)
         },
         "self_chat_unverified",
+    ) else {
+        return false;
+    };
+    named(
+        profile,
+        &[
+            "나와의 채팅, 채팅방 프로필",
+            "Chat with Myself, Chatroom Profile",
+            "Chat with Me, Chatroom Profile",
+        ],
     )
-    .is_ok()
 }
 fn field(n: &Node, main: bool) -> bool {
     n.is(EDIT, "TextField")
@@ -145,9 +153,9 @@ fn room_item(n: &Node) -> bool {
 fn room_parts(n: &Node) -> (&str, Option<&str>, bool) {
     let (name, rest) = n.name.split_once(", ").unwrap_or((&n.name, ""));
     let me =
-        matches!(name, "나와의 채팅" | "Chat with Myself" | "Chat with Me") && rest.contains(", ");
+        matches!(name, "나와의 채팅" | "Chat with Myself" | "Chat with Me") && !rest.is_empty();
     let (name, rest) = if me {
-        rest.split_once(", ").unwrap()
+        rest.split_once(", ").unwrap_or((rest, ""))
     } else {
         (name, rest)
     };
@@ -243,6 +251,10 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend, U: UiaApi> WindowsQtAx<
             .ok_or_else(|| KaxError::blocked("app_not_running"))
     }
     fn chats(&self, app: &AppInfo) -> Result<Vec<ChatInfo>> {
+        self.chats_with_unverified(app).map(|(chats, _)| chats)
+    }
+
+    fn chats_with_unverified(&self, app: &AppInfo) -> Result<(Vec<ChatInfo>, HashSet<String>)> {
         if app.locked {
             return Err(KaxError::blocked("lock_mode_active"));
         }
@@ -251,6 +263,7 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend, U: UiaApi> WindowsQtAx<
         }
         let api = &self.win.api;
         let mut chats = Vec::new();
+        let mut unverified_titles = HashSet::new();
         for h in api.handles(None) {
             if h == app.hwnd
                 || api.pid(h) != app.pid
@@ -275,13 +288,16 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend, U: UiaApi> WindowsQtAx<
                     continue;
                 }
                 let root = self.uia.root(h)?;
+                if root.is(WINDOW, "ToolTipWindow") && api.no_activate(h) {
+                    continue;
+                }
                 if lock(&root) {
                     return Err(KaxError::blocked("lock_mode_active"));
                 }
-                if root.control == WINDOW
-                    && root.class.contains("ChatWindow_QMLTYPE_")
-                    && api.is_window_enabled(h)
-                {
+                if root.control == WINDOW && root.class.contains("ChatWindow_QMLTYPE_") {
+                    if !api.is_window_enabled(h) {
+                        return Err(KaxError::blocked("modal_dialog_present"));
+                    }
                     let name = api.title(h)?;
                     if !name.is_empty() && name == root.name {
                         chats.push(ChatInfo {
@@ -295,9 +311,14 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend, U: UiaApi> WindowsQtAx<
                         });
                         continue;
                     }
+                    return Err(KaxError::blocked("target_room_window_changed"));
                 }
                 if root.is(WINDOW, "TalkMsgBox") || root.is(WINDOW, "Win32MigrationWindow") {
                     return Err(KaxError::blocked("modal_dialog_present"));
+                }
+                let title = api.title(h)?;
+                if !title.is_empty() {
+                    unverified_titles.insert(title);
                 }
             }
             if owner != 0 || cls == "#32770" || !api.is_window_enabled(h) {
@@ -316,13 +337,14 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend, U: UiaApi> WindowsQtAx<
         }) {
             return Err(KaxError::blocked("modal_dialog_present"));
         }
-        Ok(chats)
+        Ok((chats, unverified_titles))
     }
     fn exact(&self, name: &str) -> Result<Option<ChatInfo>> {
-        let mut it = self
-            .chats(&self.app()?)?
-            .into_iter()
-            .filter(|c| c.name == name);
+        let (chats, unverified) = self.chats_with_unverified(&self.app()?)?;
+        if unverified.contains(name) {
+            return Err(KaxError::blocked("target_room_window_ambiguous"));
+        }
+        let mut it = chats.into_iter().filter(|c| c.name == name);
         let first = it.next();
         if it.next().is_some() {
             return Err(KaxError::blocked("target_room_window_ambiguous"));
@@ -421,7 +443,10 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend, U: UiaApi> WindowsQtAx<
 
     fn open(&self, name: &str, require_self: bool) -> Result<Value> {
         let app = self.app()?;
-        let chats = self.chats(&app)?;
+        let (chats, unverified) = self.chats_with_unverified(&app)?;
+        if unverified.contains(name) {
+            return Err(KaxError::blocked("target_room_window_ambiguous"));
+        }
         let alias = require_self && is_self_alias(name);
         let mut matches = Vec::new();
         for c in &chats {
@@ -447,7 +472,7 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend, U: UiaApi> WindowsQtAx<
         ForegroundGuard::with_activated(api, h, |g| {
             let prior = search_value(&self.room_tree(h, g)?, true)?;
             let target = (!alias).then_some(name);
-            let result = (|| {
+            let mut result = (|| {
                 let list = self.room_query(h, target, g)?;
                 let find = |nodes: &[Node]| -> Result<Rect> {
                     let mut rows = nodes.iter().filter(|n| {
@@ -516,12 +541,19 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend, U: UiaApi> WindowsQtAx<
                 Ok(out)
             })();
             if prior.as_deref() != target {
-                g.check()?;
-                let actual = search_value(&self.uia.descendants(h)?, true)?;
-                if actual.as_deref() == target {
-                    self.room_query(h, prior.as_deref(), g)?;
-                } else if actual != prior {
-                    return Err(KaxError::blocked("search_query_changed"));
+                let restored = (|| -> Result<bool> {
+                    g.check()?;
+                    let actual = search_value(&self.uia.descendants(h)?, true)?;
+                    if actual.as_deref() == target {
+                        self.room_query(h, prior.as_deref(), g)?;
+                        Ok(true)
+                    } else {
+                        Ok(actual == prior)
+                    }
+                })()
+                .unwrap_or(false);
+                if let Ok(ref mut out) = result {
+                    out["roomSearchRestored"] = json!(restored);
                 }
             }
             result
@@ -673,6 +705,9 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend, U: UiaApi> WindowsQtAx<
                     "message_search_bar_unavailable",
                 )?;
             }
+            if !composer(&nodes)?.element.value()?.is_empty() || send_button(&nodes)?.enabled {
+                return Err(KaxError::blocked("existing_draft_preserved"));
+            }
             let edit = single(
                 &nodes,
                 |n| field(n, false),
@@ -682,9 +717,20 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend, U: UiaApi> WindowsQtAx<
             edit.element.set_value(query)?;
             edit.element.focus()?;
             self.align_keys();
-            if edit.element.value()? != query
-                || !edit.element.focused()?
-                || composer(&nodes)?.element.focused()?
+            let current_nodes = self.uia.descendants(h)?;
+            if !composer(&current_nodes)?.element.value()?.is_empty()
+                || send_button(&current_nodes)?.enabled
+            {
+                return Err(KaxError::blocked("existing_draft_preserved"));
+            }
+            let current_edit = single(
+                &current_nodes,
+                |n| field(n, false),
+                "search_query_changed",
+            )?;
+            if current_edit.element.value()? != query
+                || !current_edit.element.focused()?
+                || composer(&current_nodes)?.element.focused()?
             {
                 return Err(KaxError::blocked("search_query_changed"));
             }
@@ -834,15 +880,18 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend, U: UiaApi> WindowsOpera
             },
             "attachment_position_not_verified",
         )?;
-        let (_, top, _, bottom) = self.history(chat.hwnd, &nodes)?;
+        let (left, top, _, bottom) = self.history(chat.hwnd, &nodes)?;
         if item.rect.1 < top || item.rect.3 > bottom {
             return Err(err());
         }
         g.check()?;
         let frame = self.frame(chat.hwnd, &nodes)?;
         let boxes = photo_boxes(&frame, self.win.api.get_dpi_for_window(chat.hwnd));
-        let mut found = boxes.iter().filter(|(_, y, _, b)| {
-            *y as i32 + top >= item.rect.1 && *b as i32 + top <= item.rect.3
+        let mut found = boxes.iter().filter(|(x, y, r, b)| {
+            *x as i32 + left >= item.rect.0
+                && *r as i32 + left <= item.rect.2
+                && *y as i32 + top >= item.rect.1
+                && *b as i32 + top <= item.rect.3
         });
         let &(x, y, r, b) = found.next().ok_or_else(err)?;
         if found.next().is_some() {
@@ -867,12 +916,12 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend, U: UiaApi> KakaoBackend
     fn windows(&self) -> Result<Value> {
         let mut out = self.win.run_desktop(UIA_SOURCE, || {
             let app = self.app()?;
-            let chats = self.chats(&app)?;
+            let (chats, unverified) = self.chats_with_unverified(&app)?;
             let items: Vec<_> = chats
                 .iter()
                 .map(|c| {
                     json!({"windowTitle":c.name,"minimized":self.win.api.is_iconic(c.hwnd),
-                "readable":chats.iter().filter(|other|other.name==c.name).count()==1})
+                "readable":!unverified.contains(&c.name) && chats.iter().filter(|other|other.name==c.name).count()==1})
                 })
                 .collect();
             Ok(answer("ok", json!({"processId":app.pid,"items":items})))
@@ -1116,6 +1165,7 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend, U: UiaApi> SendDriver
             let mut target = Map::new();
             target.insert("windowIdentity".into(), json!(chat.identity()));
             target.insert("requireSelf".into(), json!(require_self));
+            target.insert("backend".into(), json!(UIA_SOURCE));
             Ok((answer("ok", json!({"windowTitle":title})), target))
         })();
         match result {

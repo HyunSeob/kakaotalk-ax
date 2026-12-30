@@ -23,6 +23,10 @@ struct State {
     chat: bool,
     other: bool,
     duplicate: bool,
+    duplicate_uia_mismatch: bool,
+    hidden_self_profile: bool,
+    tooltip: bool,
+    no_preview_self_row: bool,
     tab: bool,
     room_search: Option<String>,
     search: Option<String>,
@@ -74,6 +78,7 @@ impl Win32Api for Desktop {
                 (3, s.modal),
                 (4, s.ad),
                 (5, s.duplicate),
+                (6, s.tooltip),
                 (10, s.legacy),
             ]
             .into_iter()
@@ -88,7 +93,7 @@ impl Win32Api for Desktop {
         Ok(match h {
             1 | 10 => "KakaoTalk",
             2 | 5 => "Ada",
-            4 => "KakaoTalkUI",
+            4 | 6 => "KakaoTalkUI",
             11 => "OnlineMainView_1",
             _ => "",
         }
@@ -140,14 +145,14 @@ impl Win32Api for Desktop {
         0
     }
     fn get_owner(&self, h: usize) -> usize {
-        if matches!(h, 3 | 4) {
+        if matches!(h, 3 | 4 | 6) {
             1
         } else {
             0
         }
     }
     fn no_activate(&self, h: usize) -> bool {
-        h == 4
+        matches!(h, 4 | 6)
     }
     fn get_ancestor_root(&self, h: usize) -> usize {
         h
@@ -385,8 +390,11 @@ impl UiaApi for Desktop {
         let (class, name) = match h {
             1 if s.login => ("LoginWindow", "KakaoTalk"),
             1 => ("MainWindow", "KakaoTalk"),
-            2 | 5 => ("NormalChatWindow", "Ada"),
+            2 => ("NormalChatWindow", "Ada"),
+            5 if s.duplicate_uia_mismatch => ("NormalChatWindow", ""),
+            5 => ("NormalChatWindow", "Ada"),
             3 => ("TalkMsgBox", "Notice"),
+            6 => ("ToolTipWindow", "KakaoTalkUI"),
             _ => panic!("unexpected UIA root {h}"),
         };
         Ok(self.node("", WINDOW, class, name, (0, 0, 380, 600)))
@@ -417,7 +425,11 @@ impl UiaApi for Desktop {
                     "",
                     LIST_ITEM,
                     "ChatRoomItemDelegate",
-                    "나와의 채팅, Ada, hello, world, AM 2:11",
+                    if s.no_preview_self_row {
+                        "나와의 채팅, Ada"
+                    } else {
+                        "나와의 채팅, Ada, hello, world, AM 2:11"
+                    },
                 ));
                 t.push(node("", BUTTON, "ControlButton", "닫기"));
             }
@@ -439,6 +451,11 @@ impl UiaApi for Desktop {
             self.node("", PANE, "ChatViewFooterNormal", "", (0, 490, 380, 600)),
             self.node("draft", EDIT, "TextObjectTextArea", "", (10, 510, 340, 540)),
         ];
+        if s.hidden_self_profile {
+            let mut hidden = node("", BUTTON, "TalkProfile", "나와의 채팅, 채팅방 프로필");
+            hidden.offscreen = true;
+            t.push(hidden);
+        }
         let mut send = self.node(
             "send",
             BUTTON,
@@ -695,4 +712,79 @@ fn interruption_and_unsupported_options_never_touch_the_chat() {
     assert_eq!(k.folders().unwrap()["reason"], "folder_unsupported");
     assert_eq!(k.friends("", 10).unwrap()["reason"], "friends_unsupported");
     assert_eq!(d.state().clicks, 0);
+}
+
+#[test]
+fn review_guards_homonym_hidden_profile_draft_search_tooltip_and_terminal_result() {
+    let (_root, d, k) = setup();
+    d.state().chat = true;
+
+    // L2: non-activating Qt ToolTipWindow does not block as a modal.
+    d.state().tooltip = true;
+    assert_eq!(k.windows().unwrap()["status"], "ok");
+    d.state().tooltip = false;
+
+    // H1: same-title window with mismatched UIA name blocks instead of falling back to sibling.
+    d.state().duplicate = true;
+    d.state().duplicate_uia_mismatch = true;
+    assert_eq!(
+        k.send_message("Ada", "nope", "h1-op", 0., false).unwrap()["reason"],
+        "target_room_window_changed"
+    );
+    assert_eq!(d.state().sent, 0);
+    d.state().duplicate = false;
+    d.state().duplicate_uia_mismatch = false;
+
+    // H2: offscreen self TalkProfile cannot satisfy require_self on another chat.
+    d.state().other = true;
+    d.state().hidden_self_profile = true;
+    assert_eq!(
+        k.send_message("Ada", "nope", "h2-op", 0., true).unwrap()["reason"],
+        "self_chat_unverified"
+    );
+    assert_eq!(d.state().sent, 0);
+    d.state().other = false;
+    d.state().hidden_self_profile = false;
+
+    // H3: in-chat search refuses VK_RETURN while a composer draft exists.
+    d.state().draft = "unsent draft".into();
+    let searched = k
+        .search_messages("Ada", "hello", 3, 0, false, true, 1, 0)
+        .unwrap();
+    assert_eq!(searched["stopReason"], "existing_draft_preserved");
+    assert!(!d.state().submitted);
+    assert_eq!(d.state().draft, "unsent draft");
+    d.state().draft.clear();
+
+    // M3: two-token self-chat row without preview still parses as self.
+    d.state().no_preview_self_row = true;
+    let rooms = k.rooms("", false, 10, None).unwrap();
+    assert_eq!(rooms["items"][0]["name"], "Ada");
+    assert_eq!(rooms["items"][0]["isSelf"], true);
+    assert!(rooms["items"][0]["preview"].is_null());
+    d.state().no_preview_self_row = false;
+
+    // M1: terminal send_result stays readable with original source even under app_window_ambiguous or app exit.
+    let sent = k
+        .send_message("Ada", "recorded", "m1-op", 0., true)
+        .unwrap();
+    assert_eq!(sent["status"], "observed_in_ax");
+    assert_eq!(sent["source"], "windows_uia");
+    d.state().legacy = true;
+    let res_ambig = k.send_result("m1-op", 0.).unwrap();
+    assert_eq!(res_ambig["status"], "observed_in_ax");
+    assert_eq!(res_ambig["source"], "windows_uia");
+    d.state().qt = false;
+    d.state().legacy = false;
+    let res_closed = k.send_result("m1-op", 0.).unwrap();
+    assert_eq!(res_closed["status"], "observed_in_ax");
+    assert_eq!(res_closed["source"], "windows_uia");
+
+    // L1: unsupported Windows features preserve *_unsupported even when no app is running.
+    assert_eq!(k.folders().unwrap()["reason"], "folder_unsupported");
+    assert_eq!(k.members("Ada", 10).unwrap()["reason"], "member_list_unsupported");
+    assert_eq!(
+        k.rooms("", true, 10, None).unwrap()["reason"],
+        "room_list_scroll_unsupported"
+    );
 }

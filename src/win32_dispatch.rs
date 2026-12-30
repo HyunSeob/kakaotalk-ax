@@ -2,14 +2,15 @@
 use crate::ax_core::KakaoBackend;
 use crate::error::{KaxError, Result};
 use crate::macos_ax_logic::{MAX_MEMBER_LIMIT, MAX_ROOM_SCROLL_LIMIT};
+use crate::state::{load_private_json, sha256_hex};
 use crate::validation::{
     validate_integer, validate_operation_id, validate_query_text, validate_send_text,
     validate_title, validate_wait_seconds, validate_win_text,
 };
 use crate::win32_api::{OcrBackend, Win32Api};
 use crate::win32_clipboard::ClipboardBackend;
-use crate::win32_engine::{self, blocked_response, WIN32_SOURCE};
-use crate::win32_qt_engine::WindowsQtAx;
+use crate::win32_engine::{self, blocked_response, OCR_SOURCE, WIN32_SOURCE};
+use crate::win32_qt_engine::{WindowsQtAx, UIA_SOURCE};
 use crate::win32_uia::UiaApi;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -127,19 +128,38 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend, U: UiaApi> KakaoBackend
         }
         Ok(result)
     }
+    fn rooms(&self, query: &str, scroll: bool, limit: i64, folder: Option<&str>) -> Result<Value> {
+        validate_win_text(validate_query_text(query, true)?)?;
+        validate_integer(limit, "limit", 1, MAX_ROOM_SCROLL_LIMIT)?;
+        if folder.is_some() {
+            return self.folders();
+        }
+        if scroll {
+            return match self.selected() {
+                Ok(driver) => driver.rooms(query, scroll, limit, folder),
+                Err(_) => Ok(blocked_response(OCR_SOURCE, "room_list_scroll_unsupported")),
+            };
+        }
+        self.run(|driver| driver.rooms(query, scroll, limit, folder))
+    }
+    fn folders(&self) -> Result<Value> {
+        match self.selected() {
+            Ok(driver) => driver.folders(),
+            Err(_) => Ok(blocked_response(OCR_SOURCE, "folder_unsupported")),
+        }
+    }
+    fn members(&self, title: &str, limit: i64) -> Result<Value> {
+        validate_win_text(validate_title(title)?)?;
+        validate_integer(limit, "limit", 1, MAX_MEMBER_LIMIT)?;
+        match self.selected() {
+            Ok(driver) => driver.members(title, limit),
+            Err(_) => Ok(blocked_response(WIN32_SOURCE, "member_list_unsupported")),
+        }
+    }
     route! {
-        rooms(query: &str, scroll: bool, limit: i64, folder: Option<&str>) => {
-            validate_win_text(validate_query_text(query, true)?)?;
-            validate_integer(limit, "limit", 1, MAX_ROOM_SCROLL_LIMIT)?;
-        };
-        folders();
         search_rooms(query: &str) => { validate_win_text(validate_query_text(query, true)?)?; };
         open_room(title: &str, require_self: bool) => { validate_win_text(validate_title(title)?)?; };
         close_room(title: &str) => { validate_win_text(validate_title(title)?)?; };
-        members(title: &str, limit: i64) => {
-            validate_win_text(validate_title(title)?)?;
-            validate_integer(limit, "limit", 1, MAX_MEMBER_LIMIT)?;
-        };
         read_messages(title: &str, limit: i64, offset: i64, snapshot: &str) => {
             win32_engine::validate_read_messages(title, limit, offset, snapshot)?;
         };
@@ -164,7 +184,30 @@ impl<A: Win32Api, C: ClipboardBackend<A>, O: OcrBackend, U: UiaApi> KakaoBackend
     fn send_result(&self, id: &str, wait: f64) -> Result<Value> {
         validate_operation_id(id)?;
         validate_wait_seconds(wait)?;
-        // Terminal send records remain readable even after the client quits.
+        // Route by the journal's originating backend when available so terminal
+        // records remain readable even if the client exits or both apps run.
+        let path = self
+            .qt
+            .win
+            .state_root
+            .join(format!("{}.json", sha256_hex(id)));
+        if let Ok(Some(Value::Object(record))) = load_private_json(&path) {
+            let phase = record.get("phase").and_then(Value::as_str).unwrap_or("");
+            let backend = record.get("backend").and_then(Value::as_str);
+            if matches!(phase, "observed_in_ax" | "blocked") {
+                return if backend == Some(UIA_SOURCE) {
+                    self.qt.send_result(id, wait)
+                } else {
+                    self.qt.win.send_result(id, wait)
+                };
+            }
+            if backend == Some(UIA_SOURCE) {
+                return self.qt.send_result(id, wait);
+            }
+            if backend.is_some() {
+                return self.qt.win.send_result(id, wait);
+            }
+        }
         match self.selected() {
             Ok(driver) => driver.send_result(id, wait),
             Err(KaxError::Blocked(reason))
