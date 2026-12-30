@@ -27,7 +27,7 @@ kax ax-call METHOD --args-file /absolute/path/arguments.json
 | 분류 | `kax ax-call` 메서드 및 인자 | MCP 도구 (`kax mcp`) | 플랫폼 |
 |---|---|---|---|
 | 창·방 | `windows` | `kakaotalk_ax_windows` | 공통 |
-| 창·방 | `rooms` (`query=""`, `scroll=false`, `limit=300`, `folder=null`) | `kakaotalk_ax_rooms` | 공통 (`scroll`·`folder`: macOS) |
+| 창·방 | `rooms` (`query=""`, `scroll=false`, `limit=300`, `folder=null`) | `kakaotalk_ax_rooms` | 공통 (`folder`: macOS) |
 | 창·방 | `folders` | `kakaotalk_ax_folders` | macOS |
 | 창·방 | `search_rooms` (`query`) | `kakaotalk_ax_search_rooms` | 공통 |
 | 창·방 | `open_room` (`window_title`, `require_self=false`) | `kakaotalk_ax_open` | 공통 |
@@ -61,12 +61,12 @@ kax ax-call METHOD --args-file /absolute/path/arguments.json
 - **기본 동작**: 현재 보이는 방 목록을 반환합니다. macOS는 AX 테이블 행 수 `reportedRowCount`를, Windows는 `null`을 반환합니다.
 - **macOS 방 종류 접두어**: 목록 이름에는 `오픈채팅, `·`팀채팅, `·`나와의 채팅, `이 붙지만 창 제목에는 없습니다. 항목은 원문 `name`과 접두어를 뗀 `windowTitle`, `roomType`(`open_chat`·`team_chat`·`self_chat`·`null`), 그리고 행에 표시된 `unread`·`memberCount`·`lastMessageTime`·`muted`·`pinned`를 포함합니다(해석할 수 없으면 `null`).
   - `나와의 채팅, ` 접두어가 있고 인원 수가 없는 행을 `isSelf: true`로 표시합니다(같은 이름의 단체방은 인원 수가 있어 제외). 이는 목록 표시 기준 참고값이며, 실제 본인 방 검증은 `require_self=true`로 창 제목까지 확인합니다.
-- **macOS 스크롤 수집 (`rooms(scroll=true, limit=300)`)**: 채팅 목록을 맨 위부터 한 페이지씩 스크롤하며 `rowIndex` 기준으로 최대 `limit`개(1~1000)를 수집하고 원래 위치로 되돌립니다(`scope: "scrolled_room_list"`).
-  - 화면 밖 행을 스크롤 없이 읽으면 행마다 AX 요청이 수 ms 걸려 느립니다(방 695개 기준 약 20초 vs 스크롤 약 6초).
+- **스크롤 수집 (`rooms(scroll=true, limit=300)`)**: 채팅 목록을 맨 위부터 한 페이지씩 스크롤하며 최대 `limit`개(1~1000)를 수집하고 원래 위치로 되돌립니다(`scope: "scrolled_room_list"`).
+  - macOS는 화면 밖 행을 스크롤 없이 읽으면 행마다 AX 요청이 수 ms 걸려 느립니다(방 695개 기준 약 20초 vs 스크롤 약 6초).
+  - Windows는 `WM_MOUSEWHEEL` + `PrintWindow` OCR로 페이지별 방 목록을 수집하고 겹치는 행을 순서대로 중복 제거한 뒤 원래 스크롤 위치로 복원합니다(`rowsSource: "windows_ocr+scroll"`, `historyComplete: false`, `reportedRowCount: null`).
   - `stopReason`: `complete` · `limit` · `end_of_list` · `no_new_rows` · `user_scrolled` · `tool_call_time_limit`.
-  - `historyComplete: true`는 `reportedRowCount`개를 모두 읽었고 도중에 새 메시지 등으로 목록이 바뀌지 않았다(`listChanged: false`)는 뜻입니다.
+  - `historyComplete: true`는 macOS에서 `reportedRowCount`개를 모두 읽었고 도중에 새 메시지 등으로 목록이 바뀌지 않았다(`listChanged: false`)는 뜻입니다.
   - 도중에 사용자가 스크롤하면 중단하고 위치를 되돌리지 않습니다(`userScrolled: true`, `scrollRestored: false`).
-  - Windows는 `room_list_scroll_unsupported`.
 - **macOS 채팅방 폴더 (`folders`, `rooms(folder=...)`)**:
   - `folders`는 채팅 목록 상단 폴더의 `{name, index, unread, selected}`를 반환합니다.
   - `rooms(folder="안읽음")`은 `AXSelectedChildren`으로 폴더를 전환해 목록이 실제로 바뀐 것을 확인한 뒤 읽고(`scroll` 병행 가능), 실패하더라도 원래 폴더와 스크롤 위치로 되돌립니다(복원 최대 3초, 호출 한도를 소폭 초과할 수 있음). 결과에 `folder`·`folderChanged`·`folderRestored`가 포함됩니다.
