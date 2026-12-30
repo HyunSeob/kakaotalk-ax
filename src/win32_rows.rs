@@ -62,6 +62,14 @@ fn attachment_type(body: &str) -> Option<&'static str> {
     }
 }
 
+fn is_qt_placeholder_row(sender: Option<&str>, body: &str) -> bool {
+    matches!(sender, Some("(알 수 없음)" | "(Unknown)"))
+        && matches!(
+            body,
+            "[안내] 표시할 수 없는 메시지입니다." | "[Notice] This message cannot be displayed."
+        )
+}
+
 pub fn transcript_rows(text: &str) -> Vec<Value> {
     let separator = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let mut records: Vec<&str> = text.split(separator).collect();
@@ -110,7 +118,12 @@ pub fn transcript_rows(text: &str) -> Vec<Value> {
                 .name("body")
                 .map(|m| m.as_str().to_string())
                 .unwrap_or_default();
-            ("text", s, t, b)
+            let k = if is_qt_placeholder_row(s.as_deref(), &b) {
+                "unclassified"
+            } else {
+                "text"
+            };
+            (k, s, t, b)
         } else {
             (
                 if is_date { "date" } else { "unclassified" },

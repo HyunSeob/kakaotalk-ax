@@ -47,6 +47,19 @@ fn keeps_utf16_content_and_record_separators_distinct() {
 }
 
 #[test]
+fn qt_undisplayable_placeholder_rows_are_unclassified() {
+    let raw = "[(알 수 없음)] [오전 9:00] [안내] 표시할 수 없는 메시지입니다.\r\n\
+               --------------- 2026년 12월 30일 수요일 ---------------\r\n\
+               [허드] [오전 11:25] 안녕\r\n\
+               [(Unknown)] [9:00 AM] [Notice] This message cannot be displayed.\r\n";
+    let rows = transcript_rows(raw);
+    let kinds: Vec<&str> = rows.iter().map(|r| r["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, vec!["unclassified", "date", "text", "unclassified"]);
+    assert_eq!(rows[0]["text"], "[안내] 표시할 수 없는 메시지입니다.");
+    assert_eq!(rows[2]["text"], "안녕");
+}
+
+#[test]
 fn attachments_and_system_rows_keep_their_original_text() {
     let rows = transcript_rows(
         "2026년 11월 22일 일요일\r\n누군가님이 들어왔습니다.\r\n\
